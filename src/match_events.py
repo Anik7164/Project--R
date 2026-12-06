@@ -660,11 +660,20 @@ def goals_from_scoreboard(match, video_path, start_score=(0, 0),
     return events
 
 
-def add_play_events(match, events, start_minute=0):
-    """Passes, tackles, runs (play_events.py) between the bigger events,
-    and a team introduction at the start."""
+DOWN_NEAR_EVENT_SECONDS = 4.0   # a fall this close to a foul or card already said is that one
+
+
+def add_play_events(match, events, start_minute=0, frame_size=None):
+    """Players down after a tackle or foul, then passes, tackles, runs
+    (play_events.py) between the bigger events, and a team introduction
+    at the start. frame_size: (height, width) of the picture, if known."""
     import play_events
 
+    near = DOWN_NEAR_EVENT_SECONDS * match.fps
+    downs = [_event(match, frame, kind, players, 0.5, "player down", start_minute)
+             for frame, kind, players in play_events.players_down(match, frame_size)
+             if not any(abs(frame - e["frame"]) <= near for e in events)]
+    events = sorted(events + downs, key=lambda e: e["frame"])
     found = play_events.candidates(match, find_touches(match))
     kept = play_events.thin_out(found, match.fps, [e["frame"] for e in events])
     play = [_event(match, frame, kind, players, 0.5, "possession", start_minute)
@@ -841,10 +850,12 @@ def main():
     args = parser.parse_args()
 
     name = args.video.stem
+    capture = cv2.VideoCapture(str(args.video))
     if args.fps is None:
-        capture = cv2.VideoCapture(str(args.video))
         args.fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
-        capture.release()
+    frame_size = (int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                  int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))) if capture.isOpened() else None
+    capture.release()
     match = load_match(
         TRACKING_DIR / f"{name}_tracks.csv",
         TRACKING_DIR / f"{name}_teams.csv",
@@ -914,7 +925,7 @@ def main():
                 key=lambda e: e["frame"])
 
     if not args.no_play:
-        events = add_play_events(match, events, args.start_minute)
+        events = add_play_events(match, events, args.start_minute, frame_size or None)
     if cues:
         events = sorted(events + audio_events.events_from_sound(
             match, events, cues, find_touches(match),

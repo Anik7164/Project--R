@@ -121,12 +121,13 @@ MAX_LATE = {"goal": 60.0, "foul": 40.0, "shootout_start": 240.0, "shootout_kick"
 DEFAULT_MAX_LATE = 12.0
 # The same event found again by a later look.
 SAME_EVENT = {"goal": 60.0, "possession_spell": 15.0, "shootout_start": 600.0,
-              "big_chance": 12.0, "whistle_stop": 12.0}
+              "big_chance": 12.0, "whistle_stop": 12.0, "player_down": 10.0}
 DEFAULT_SAME_EVENT = 6.0
 # Lines that only describe play give way to anything else.
 PLAY_TYPES = {"pass", "long_pass", "run_with_ball", "tackle_won", "interception",
               "possession_spell", "filler"}
 PLAY_GAP = 5.0           # between two play lines
+NEUTRAL_SILENCE = 12.0   # a general filler line ("both teams look for a chance") at most this often
 SPEECH_BACKLOG = 2       # play lines are not spoken when this many wait
 
 
@@ -419,11 +420,19 @@ class PictureWatch:
     PLAYERS_SHARE = 0.3     # frames with players a match shows, at least
     BALL_SHARE = 0.3        # ... or frames with the ball, when players show in BALL_PLAYERS
     BALL_PLAYERS = 0.1
+    # The camera shows the crowd (a broadcast cuts to the stands after a
+    # goal or a big chance): in most frames of the last CROWD_SECONDS,
+    # CROWD_PEOPLE or more people at least CROWD_HEIGHT of the picture tall.
+    CROWD_SECONDS = 2.0
+    CROWD_HEIGHT = 0.2
+    CROWD_PEOPLE = 4
+    CROWD_SHARE = 0.6
 
     def __init__(self, need, live):
         self.need, self.live = need, live
         self.players_share = self.PLAYERS_SHARE
         self.people = deque()         # (seconds, people in that frame, ball found)
+        self.close_up = deque()       # (seconds, people at least CROWD_HEIGHT tall)
         self.last_at = None
         self.last_wall = None
         self.blank_since = None
@@ -435,12 +444,16 @@ class PictureWatch:
         picture's height (a plain number counts that many small people)."""
         self.last_at, self.last_wall = at, wall
         if isinstance(people, (int, float)):
-            small = int(people)
+            small, big = int(people), 0
         else:
             small = sum(1 for height in people if height <= self.SMALL)
+            big = sum(1 for height in people if height >= self.CROWD_HEIGHT)
         self.people.append((at, small, bool(ball)))
         while self.people[0][0] < at - self.EMPTY:
             self.people.popleft()
+        self.close_up.append((at, big))
+        while self.close_up[0][0] < at - self.CROWD_SECONDS:
+            self.close_up.popleft()
         if picture is None:
             return
         small = cv2.resize(cv2.cvtColor(picture, cv2.COLOR_BGR2GRAY), (64, 36),
@@ -465,9 +478,17 @@ class PictureWatch:
             self.need = 1
             self.players_share = 0.15
 
+    def crowd_in_view(self):
+        """Does the camera show the crowd close up just now?"""
+        if len(self.close_up) < 3:
+            return False
+        crowd = sum(big >= self.CROWD_PEOPLE for _, big in self.close_up)
+        return crowd >= self.CROWD_SHARE * len(self.close_up)
+
     def restart(self):
         """Another camera: what the last one showed no longer counts."""
         self.people.clear()
+        self.close_up.clear()
         self.blank_since = self.same_since = self._small = None
 
     def state(self, wall=None):
@@ -533,7 +554,9 @@ class SoundTrack(threading.Thread):
         if ffmpeg is None:
             self.error = "ffmpeg not found (pip install imageio-ffmpeg): no sound cues."
             return
-        seek = ["-ss", str(self.start_at)] if self.start_at > 0 else []
+        # A file started part way is read from there; a microphone chosen
+        # during the match only starts its clock there.
+        seek = ["-ss", str(self.start_at)] if self.start_at > 0 and not self.live else []
         command = [ffmpeg, "-loglevel", "error", "-nostdin", *seek, *self.input_args,
                    "-vn", "-ac", "1", "-ar", str(audio_cues.SAMPLE_RATE),
                    "-f", "s16le", "pipe:1"]
@@ -916,6 +939,7 @@ class LiveMatch:
         self.recent_texts = deque(maxlen=8)
         self.intro_said = False
         self.last_filler_team = None
+        self.last_goal = None         # (seconds, team) of the last goal: the filler talks about it
         self.cue_counts = {"whistle": 0, "crowd_roar": 0}
         self.notes = []
         self.source = None
@@ -1131,13 +1155,14 @@ class LiveMatch:
         self.last_frame = -1
         self.sample_step = max(1, int(round(self.fps / TEAM_SAMPLE_PER_SECOND)))
 
-    def _start_sound(self):
+    def _start_sound(self, at=0.0):
         kind = self.spec["kind"]
         if kind in ("camera", "phone"):
             mic = (self.settings["mic"] or "").strip()
             if not mic:
-                self.note("No microphone chosen: whistles and the crowd are not heard, "
-                          "so only what the picture shows is said.")
+                self.note("No microphone chosen: whistles and the crowd are not heard, so free "
+                          "kicks, fouls and goals are rarely found. Choose one under Microphone "
+                          "(it is used at once, the match goes on).")
                 return
             if sys.platform == "win32":
                 args = ["-f", "dshow", "-i", mic if mic.startswith("audio=") else f"audio={mic}"]
@@ -1148,9 +1173,29 @@ class LiveMatch:
         else:
             args = ["-i", self.spec["url"] if kind == "url" else str(self.spec["path"])]
         self.sound = SoundTrack(args, lambda: self.clock, self.source.live,
-                                0.0 if self.source.live else float(self.settings["start"]),
+                                at if self.source.live else float(self.settings["start"]),
                                 self._sound_chunk)
         self.sound.start()
+
+    def set_mic(self, mic):
+        """The operator chose (or changed) the microphone while the match
+        runs: it is listened to from now on."""
+        if self.spec["kind"] not in ("camera", "phone"):
+            raise ValueError("A video or stream brings its own sound.")
+        mic = (mic or "").strip()
+        with self.say_lock:             # not in the middle of a look at the match
+            if mic == (self.settings["mic"] or "").strip() and self.sound is not None:
+                return
+            self.settings["mic"] = mic
+            old, self.sound = self.sound, None
+            if old is not None:
+                old.close()
+            self.cue_counts = {"whistle": 0, "crowd_roar": 0}
+            if self.source is None:
+                return                  # still starting: _run opens it
+            self._start_sound(at=self.clock)
+        if mic:
+            self.note(f"Listening to {mic} from now on.")
 
     def _sound_chunk(self, at, data):
         self.publish_bytes(b"\x02" + struct.pack("<d", at) + data)
@@ -1797,7 +1842,7 @@ class LiveMatch:
                 after = rules.AFTER_GOAL_SECONDS
                 events = [e for e in events if not any(
                     0 <= e["time"] - g["time"] <= after for g in goals)] + goals
-        events = [e for e in rules.add_play_events(match, events, 0)
+        events = [e for e in rules.add_play_events(match, events, 0, getattr(self, "frame_shape", None))
                   if e["type"] != "match_intro"]
         if cues:
             # (the penalties count as said, so a kick's roar is not a second line)
@@ -1843,6 +1888,7 @@ class LiveMatch:
 
     def _count_goal(self, event):
         team = event.get("team")
+        self.last_goal = (event["time"], team)
         if team in self.score:
             self.score[team] += 1
             event["score"] = f"{self.score['team_a']}-{self.score['team_b']}"
@@ -1850,31 +1896,40 @@ class LiveMatch:
 
     def _fill_silence(self, match, now):
         """fill_commentary.py, live: a short line when nothing was said
-        for a while."""
+        for a while. What it is about follows the moment: the shootout,
+        the minute after a goal, the crowd when the camera shows the
+        stands, the team on the ball; a general line only when nothing
+        is known, and those less often (NEUTRAL_SILENCE)."""
         if self.silent(now) or (self.kickoff is None and not self.lines and now < 5):
             return
         last = self.lines[-1]["said_at"] if self.lines else float(self.settings["start"])
         shootout = self.in_shootout(now)
         if not shootout and any(now > end for _, end in self.shootouts):
             return                      # after the shootout: the match is over
-        wait = filler.SHOOTOUT_EVERY if shootout else filler.MAX_SILENCE
-        if now - last < wait:
+        if now - last < (filler.SHOOTOUT_EVERY if shootout else filler.MAX_SILENCE):
             return
-        last_text = self.lines[-1]["text"] if self.lines else None
+        recent = [l["text"] for l in self.lines[-filler.RECENT_LINES:]]
+        colours = {t: BENGALI_COLOUR_NAMES.get(c) for t, c in (match.team_colours or {}).items()}
         team = None
         if shootout:
-            text = filler.pick(filler.SHOOTOUT, last_text, self.rng)
+            text = filler.pick(filler.SHOOTOUT, recent, self.rng)
+        elif self.last_goal is not None and now - self.last_goal[0] <= filler.AFTER_GOAL_SECONDS:
+            text = filler.after_goal_line(self.last_goal[1], colours, recent, self.rng)
+        elif self.watch.crowd_in_view():
+            text = filler.pick(filler.CROWD, recent, self.rng)
         else:
             touches = sorted(play_reliable(match), key=lambda t: t.start)
             team = filler.ball_team(touches, self.fps, now)[0]
-            colour = BENGALI_COLOUR_NAMES.get((match.team_colours or {}).get(team))
-            if team and colour:
+            if team and colours.get(team):
                 options = (filler.CHANGE if self.last_filler_team
                            and self.last_filler_team != team else filler.KEEPING)
                 self.last_filler_team = team
-                text = filler.pick(options, last_text, self.rng).format(team=colour)
+                text = filler.pick(options, recent, self.rng, team=colours[team])
             else:
-                text = filler.pick(filler.NEUTRAL, last_text, self.rng)
+                team = None
+                if now - last < NEUTRAL_SILENCE:
+                    return
+                text = filler.pick(filler.NEUTRAL, recent, self.rng)
         event = {"frame": int(now * self.fps), "time": round(now - 1.0, 2), "type": "filler",
                  "players": [], "confidence": 0.5, "source": "filler"}
         if team:
@@ -1952,6 +2007,7 @@ class LiveMatch:
                 self.second_half = self.full_time = self.manual_shootout = None
                 self.pauses, self.shootouts = [], []
                 self.score = {"team_a": 0, "team_b": 0}
+                self.last_goal = None
                 self.note("Kick-off again: the match clock and the score start over.")
             self.kickoff, self.intro_said = now, True
             self.pauses = [p for p in self.pauses if p[1] is not None and p[1] < now]
@@ -2001,6 +2057,7 @@ class LiveMatch:
             if team in self.score and self.score[team] > 0:
                 self.score[team] -= 1
             event["type"] = "undo_goal"
+            self.last_goal = None
         else:
             raise ValueError(f"unknown action {action!r}")
         self._say(event, match, now, text)

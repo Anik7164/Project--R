@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -255,7 +256,8 @@ def test_shootout_kick_is_said_after_the_wait_ends_not_during_it():
 
 
 def test_cameras_are_set_up_first_and_kickoff_starts_the_commentary():
-    MAX_SILENCE = live_engine.filler.MAX_SILENCE
+    # (nobody seen on the ball: a general line, and those come less often)
+    MAX_SILENCE = live_engine.NEUTRAL_SILENCE
 
     match, said = _match(wait_kickoff=True)
     match.state = "running"
@@ -1147,3 +1149,85 @@ def test_a_picture_that_cannot_be_analysed_does_not_stop_a_live_match(monkeypatc
         time.sleep(0.05)
     assert match.state == "failed" and "bad picture" in match.message
     match.stop()
+
+
+def test_filler_lines_do_not_repeat_and_general_ones_come_less_often():
+    match, said = _match()
+    match.kickoff = 0.0
+    for clock in range(2, 400, 2):
+        match.clock = float(clock)
+        match._tick()
+    lines = _lines(said)
+    texts = [l["text"] for l in lines]
+    assert len(lines) >= 25
+    recent = live_engine.filler.RECENT_LINES
+    for i in range(len(texts)):
+        assert texts[i] not in texts[max(0, i - recent):i]
+    gaps = [b["said_at"] - a["said_at"] for a, b in zip(lines, lines[1:])]
+    assert min(gaps) >= live_engine.NEUTRAL_SILENCE
+
+
+def test_after_a_goal_the_filler_talks_about_the_goal():
+    from fill_commentary import AFTER_GOAL, AFTER_GOAL_TEAM, NEUTRAL
+
+    match, said = _match()
+    match.kickoff = 0.0
+    match.team_colours = {"team_a": "red", "team_b": "white"}
+    match.clock = 100.0
+    match.operator("goal", "team_a")
+    after = {t.format(team="লাল") for t in AFTER_GOAL_TEAM} | set(AFTER_GOAL)
+    for clock in range(102, 146, 2):
+        match.clock = float(clock)
+        match._tick()
+    fillers = [l["text"] for l in _lines(said) if l["type"] == "filler"]
+    assert fillers and all(text in after for text in fillers)
+    for clock in range(146, 200, 2):
+        match.clock = float(clock)
+        match._tick()
+    assert _lines(said)[-1]["text"] in NEUTRAL      # a minute later: play again
+
+
+def test_a_player_down_is_said_without_ball_or_sound():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    match.teams = {i: {"team": "team_a" if i % 2 else "team_b", "role": "player",
+                       "team_colour": "red" if i % 2 else "white"} for i in range(1, 7)}
+    _running(match, 0, 30)
+    for frame in range(int(20 * 12), int(22 * 12)):    # player 2 on the ground at 0:20
+        match.tracks[frame] = [(t, box) if t != 2 else (2, (200, 280, 260, 300))
+                               for t, box in match.tracks[frame]]
+    for clock in range(22, 32, 2):
+        match.clock = float(clock)
+        match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "player_down" and 19.5 <= line["time"] <= 20.5
+
+
+def test_a_microphone_chosen_during_the_match_is_listened_to(monkeypatch):
+    started = []
+
+    class Track:
+        def __init__(self, args, clock, live, start=0.0, on_chunk=None):
+            self.args, self.live, self.start_at = args, live, start
+            self.samples, self.error = 0, None
+            started.append(self)
+
+        def start(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+        def cues(self, until):
+            return []
+
+    monkeypatch.setattr(live_engine, "SoundTrack", Track)
+    match, said = _match()
+    match.source = SimpleNamespace(live=True, describe=lambda: "camera 0")
+    match.clock = 300.0
+    match.set_mic("Microphone (USB)")
+    [track] = started
+    assert match.sound is track and track.live and track.start_at == 300.0
+    assert any("Microphone (USB)" in a for a in track.args)
+    match.set_mic("")                               # off again
+    assert match.sound is None and getattr(track, "closed", False)

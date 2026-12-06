@@ -819,6 +819,18 @@ function camerasChanged() {
   });
 }
 
+async function micChanged() {
+  const mic = $("mic").value.trim();
+  remember("mic", mic);
+  if (!matchRunning() || sourceKind !== "camera") return;
+  try {
+    await api("/api/match/mic", { mic });
+    toast(mic ? `Listening to ${mic}` : "Microphone off");
+  } catch (error) {
+    toast(error.message || String(error));
+  }
+}
+
 // An iPhone with the Project R app was chosen: it is asked to start its
 // camera now, so it is filming by the time Show or Start is pressed.
 async function wakePhone(device) {
@@ -966,6 +978,10 @@ function wire() {
   $("cameraCount").onchange = (event) => { setCameraCount(Number(event.target.value)); camerasChanged(); };
   $("swapCameras").onclick = swapCameras;
   $("refreshCameras").onclick = loadCameras;
+  // The microphone is remembered, and one chosen while the match runs is
+  // listened to at once (whistles and the crowd find free kicks and goals).
+  $("mic").value = remembered("mic") || "";
+  $("mic").onchange = micChanged;
   $("copyBroadcast").onclick = () => {
     $("broadcastUrl").select();
     navigator.clipboard?.writeText($("broadcastUrl").value)

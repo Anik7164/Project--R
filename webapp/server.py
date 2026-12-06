@@ -520,6 +520,22 @@ async def match_cameras(request: Request):
     return {"ok": True}
 
 
+@app.post("/api/match/mic")
+async def match_mic(request: Request):
+    """The operator chose the microphone while the match runs: whistles and
+    the crowd are heard from now on."""
+    need_operator(request)
+    match = hub.match
+    if match is None or match.state not in ("starting", "running"):
+        raise HTTPException(409, "No match is running.")
+    body = await request.json()
+    try:
+        await asyncio.to_thread(match.set_mic, str(body.get("mic") or ""))
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    return {"ok": True}
+
+
 @app.post("/api/camera/selection")
 async def camera_selection(request: Request):
     """Which devices the operator has chosen for camera 1, 2 and 3 now: an

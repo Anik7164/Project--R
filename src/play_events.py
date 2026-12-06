@@ -174,6 +174,83 @@ def thin_out(found, fps, busy_frames=()):
     return sorted(kept, key=lambda c: c[0])
 
 
+# A player on the ground: the tackle or foul that put him there. It needs
+# neither the ball nor the sound, only the player's box: someone lying on
+# the grass is wider than tall. Checked on match4 (local match, tracks from
+# the whole video): a box wider than tall for 0.5 s or more gave 12
+# moments, 11 of them real (9 of the 11 tackles and fouls of the truth
+# list, one keeper down after a shot), one not in the list.
+DOWN_RATIO = 1.0           # width / height at least this: lying down
+DOWN_SECONDS = 0.5         # ... for at least this long
+DOWN_GAP_SECONDS = 0.5     # missed frames inside one fall
+DOWN_MERGE_SECONDS = 5.0   # falls this close are one moment
+DOWN_MIN_HEIGHT = 0.02     # of the picture's height (a speck far away is not a player)
+DOWN_EDGE = 0.01           # a box touching the picture's edge is someone cut off, not lying
+DOWN_NEAR_HEIGHTS = 2.5    # an opponent this close (in lying-box widths) made the tackle
+
+
+def players_down(match, frame_size=None):
+    """[(frame, kind, players)] with kind "player_down": a player (not a
+    goalkeeper or referee) lying on the ground for DOWN_SECONDS or more.
+    frame_size: (height, width) of the picture, to leave out cut-off boxes
+    at its edge (and tiny ones)."""
+    fps = match.fps
+    height, width = frame_size or (None, None)
+    lying = {}                 # track id -> frames it lies in
+    for frame in sorted(match.tracks):
+        for track_id, (x1, y1, x2, y2) in match.tracks[frame]:
+            w, h = x2 - x1, y2 - y1
+            if h <= 0 or w < DOWN_RATIO * h:
+                continue
+            if match.role(track_id) in ("goalkeeper", "referee"):
+                continue
+            if height and (h < DOWN_MIN_HEIGHT * height or y2 >= (1 - DOWN_EDGE) * height
+                           or x1 <= DOWN_EDGE * width or x2 >= (1 - DOWN_EDGE) * width):
+                continue
+            lying.setdefault(track_id, []).append(frame)
+    falls = []                 # (first frame, last frame, track id)
+    gap = DOWN_GAP_SECONDS * fps
+    for track_id, frames in lying.items():
+        first = last = frames[0]
+        for frame in frames[1:] + [None]:
+            if frame is not None and frame - last <= gap:
+                last = frame
+                continue
+            if (last - first) / fps >= DOWN_SECONDS:
+                falls.append((first, last, track_id))
+            if frame is not None:
+                first = last = frame
+    found = []
+    for first, last, track_id in sorted(falls):
+        if found and first - found[-1][0] < DOWN_MERGE_SECONDS * fps:
+            continue
+        players = [_player(match, "fouled", track_id)]
+        tackler = _opponent_near(match, first, track_id)
+        if tackler is not None:
+            players.insert(0, _player(match, "fouler", tackler))
+        found.append((first, "player_down", players))
+    return found
+
+
+def _opponent_near(match, frame, track_id):
+    box = _box(match, frame, track_id)
+    team = match.team(track_id)
+    if box is None or team is None:
+        return None
+    centre = np.array([(box[0] + box[2]) / 2, box[3]])
+    reach = DOWN_NEAR_HEIGHTS * max(1.0, box[2] - box[0])
+    best, best_distance = None, None
+    for other, other_box in match.tracks.get(frame, []):
+        if other == track_id or match.team(other) in (None, team) \
+                or match.role(other) != "player":
+            continue
+        distance = np.linalg.norm(np.array([(other_box[0] + other_box[2]) / 2, other_box[3]])
+                                  - centre)
+        if distance <= reach and (best_distance is None or distance < best_distance):
+            best, best_distance = other, distance
+    return best
+
+
 def match_intro(match):
     """The two teams by kit colour, for a line at the start; None if the
     colours are not known."""

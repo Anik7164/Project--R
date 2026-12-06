@@ -59,3 +59,27 @@ def test_intro_and_two_player_templates():
     assert fill_template(templates, 3, who, random.Random(0),
                          {"to_player": "B"}) in {"A to B", "pass by A"}
     assert fill_template(templates, 3, who, random.Random(0)) == "pass by A"
+
+
+def test_a_player_lying_down_after_a_challenge_is_found():
+    from play_events import players_down
+
+    frames = range(0, 90)
+    positions = {f: {1: (300, 300), 2: (330, 300), 3: (700, 300)} for f in frames}
+    match = _match(positions, {}, {1: "team_a", 2: "team_b", 3: "team_a"})
+    for frame in range(40, 70):                 # player 2 on the ground for 1 s
+        match.tracks[frame] = [(t, box) if t != 2 else (2, (300, 285, 360, 300))
+                               for t, box in match.tracks[frame]]
+    [(frame, kind, players)] = players_down(match, (720, 1280))
+    assert kind == "player_down" and frame == 40
+    assert [(p["role"], p["track_id"]) for p in players] == [("fouler", 1), ("fouled", 2)]
+    # A box only cut off by the bottom of the picture is not someone lying.
+    for frame in range(40, 70):
+        match.tracks[frame] = [(t, box) if t != 2 else (2, (300, 700, 360, 719))
+                               for t, box in match.tracks[frame]]
+    assert players_down(match, (720, 1280)) == []
+    # Nor is a moment of a wide box (two players merged for a frame or two).
+    for frame in range(40, 70):
+        match.tracks[frame] = [(t, box) if t != 2 or frame > 43 else (2, (300, 285, 360, 300))
+                               for t, box in match.tracks[frame]]
+    assert players_down(match, (720, 1280)) == []
