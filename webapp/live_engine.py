@@ -30,10 +30,16 @@ that follows it, a whistle needs a few seconds to see nothing bigger
 happened. That wait (SETTLE) is why the browser shows the picture a few
 seconds late: the line then lands on the moment it is about.
 
+A broadcast's scoreboard is read live (scoreboard.LiveScoreboard): a
+change of the score is a goal, said a few seconds after it, and the
+scoreboard going out of view is a replay (said once; nothing new is said
+about what it shows again).
+
 Not live yet: cards (they need a scan of every frame around the referee
-and were unreliable from one camera anyway), the scoreboard, jersey
-numbers, the SoccerNet event model. The operator buttons cover what the
-camera cannot see (kick-off, half-time, a goal, a card).
+and were unreliable from one camera anyway), jersey numbers, the
+SoccerNet event model. The operator buttons cover what the camera cannot
+see (kick-off, half-time, a goal, a card); their lines are made ahead,
+so they are said at once.
 """
 
 import sys
@@ -66,6 +72,7 @@ import audio_events  # noqa: E402
 import fill_commentary as filler  # noqa: E402
 import match_events as rules  # noqa: E402
 import penalty_kicks  # noqa: E402
+import scoreboard as board_reader  # noqa: E402
 import player_identity  # noqa: E402
 from appearance import BENGALI_COLOUR_NAMES, extract_descriptor  # noqa: E402
 
@@ -78,8 +85,10 @@ WINDOW_EDGE = 15.0       # events this close to the window's start are cut off o
 TEAM_REFIT_SECONDS = 30.0
 MAX_QUICK_VOTES = 2000   # players with a team from their kit before the next refit
 QUICK_VOTES = 2          # kit samples that give a new player a team
-NEAR_BALL_HEIGHTS = 1.5  # the ball this near a player's feet (in his heights): his team's ball
-NEAR_BALL_SECONDS = 0.5  # ... in this much of the last few seconds at least
+NEAR_BALL_HEIGHTS = 1.0  # the ball this near a player's feet (in his heights): his team's ball
+NEAR_BALL_SECONDS = 0.8  # ... in this much of the last few seconds at least
+NEAR_BALL_SHARE = 0.75   # ... and in this share of the frames the ball was seen
+CHANGE_LINE_SECONDS = 20.0   # "the ball was won" only when the touches say so and the other team had it this recently
 GRASS_EVERY = 3          # every this many analysed frames: where the grass begins (throw-ins)
 RESTART_LOOK_BEFORE = 3.0    # seconds before play went on that say where the ball was
 RESTART_LOOK_AFTER = 0.5
@@ -162,6 +171,20 @@ EDGE_TRIES = 3           # for a line that matters (2 for a play line)
 EDGE_DOWN_LINES = 3      # lines in a row without an answer: the online voice is taken to be gone
 EDGE_RETRY_SECONDS = 60.0    # ... and is tried again this often
 PLAY_LINE_STALE = 6.0    # a play line that waited this long for the voice is left unsaid
+EDGE_HEDGE = 2.5         # no sound from the online voice by then: it is asked once more, the first answer wins
+EDGE_DEADLINE = (6.0, 10.0)   # seconds in all for a play line / a line that matters
+BOARD_LINK_SECONDS = 90.0     # the Goal button and a change on the scoreboard this close: one goal
+PENALTY_SECONDS = 150.0       # after the Penalty button: the next wait-then-kick is the penalty, a goal is from it
+BUTTON_TEAM_SECONDS = 60.0    # a corner or free kick given this long before a goal: that team was attacking
+REPLAY_SECONDS = 2.5          # the scoreboard out of view this long: a replay (nothing new is said about it)
+REPLAY_LONGEST = 40.0         # ... longer: something else (a break, a lineup graphic)
+REPLAY_AFTER_GOAL = 60.0      # a replay starting this soon after a goal shows the goal
+RESTARTS = {"freekick", "throw_in", "goal_kick", "corner_kick"}
+# The operator's buttons say short lines about the team (no minute, no
+# player), so every one of them can be made ahead and said at once.
+OPERATOR_TEMPLATES = {"corner_kick": "corner_awarded", "freekick": "freekick_awarded",
+                      "penalty": "penalty_awarded", "yellow_card": "yellow_card_team",
+                      "red_card": "red_card_team"}
 
 
 def clock_text(seconds):
@@ -794,6 +817,10 @@ class Speaker:
     once the next time, and the general lines are made ahead while the
     voice has nothing to do (prepare()).
 
+    One worker only takes lines that matter, so a goal never waits behind
+    play lines. The online voice is asked again (EDGE_HEDGE) when it is
+    slow to answer, and the first answer wins.
+
     One voice for the whole match: when the online voice does not answer,
     a play line is left unsaid (it is still shown) rather than said in
     another voice. Only a line that matters is said in the offline voice
@@ -804,7 +831,8 @@ class Speaker:
     def __init__(self, voice, speaker, folder, on_ready, on_note, workers=SPEECH_WORKERS):
         self.voice_name, self.speaker_name = voice, speaker
         self.folder, self.on_ready, self.on_note = folder, on_ready, on_note
-        self.queue = queue.PriorityQueue()
+        self.queue = queue.PriorityQueue()   # play lines
+        self.urgent = queue.Queue()          # lines that matter: before the play lines
         self.order = itertools.count()
         self.stopping = threading.Event()
         self.lock = threading.Lock()
@@ -818,7 +846,8 @@ class Speaker:
         self.busy = 0                # lines being made now
         self.making_ahead = False
         self.ahead = []              # texts to make before they are needed
-        self.threads = [threading.Thread(target=self._work, daemon=True) for _ in range(workers)]
+        self.threads = ([threading.Thread(target=self._work, daemon=True) for _ in range(workers)]
+                        + [threading.Thread(target=self._work, args=(True,), daemon=True)])
 
     # -- what the match calls --------------------------------------------
 
@@ -827,26 +856,40 @@ class Speaker:
             thread.start()
 
     def backlog(self):
-        return self.queue.qsize() + self.busy
+        return self.queue.qsize() + self.urgent.qsize() + self.busy
 
     def say(self, line, urgent=False):
         if self.voice_name != "off":
-            self.queue.put((0 if urgent else 1, next(self.order), time.monotonic(), urgent, line))
+            item = (0 if urgent else 1, next(self.order), time.monotonic(), urgent, line)
+            (self.urgent if urgent else self.queue).put(item)
 
     def drop(self):
         """Forget the lines not spoken yet."""
-        try:
-            while True:
-                self.queue.get_nowait()
-        except queue.Empty:
-            pass
+        for waiting in (self.urgent, self.queue):
+            try:
+                while True:
+                    waiting.get_nowait()
+            except queue.Empty:
+                pass
 
-    def prepare(self, texts):
-        """Lines likely to be said (the general play lines): made while the
-        voice has nothing else to do, so they are ready at once."""
+    def prepare(self, texts, first=False):
+        """Lines likely to be said: made while the voice has nothing else
+        to do, so they are ready at once. first: before the others waiting
+        (the operator's buttons)."""
         with self.lock:
             known = set(self.ahead)
-            self.ahead.extend(t for t in texts if t and t not in known)
+            new = [t for t in dict.fromkeys(texts) if t and t not in known]
+            self.ahead = new + self.ahead if first else self.ahead + new
+
+    def ready(self, text):
+        """Is this line's voice made already (said before, or made ahead)?"""
+        if self.voice_name == "off" or not text:
+            return False
+        path = self._cached("mms" if self.voice_name == "mms" else "edge", text)
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
 
     def set_voice(self, voice=None, speaker=None):
         """The operator chose another voice or speaker during the match."""
@@ -871,8 +914,10 @@ class Speaker:
         digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:20]
         return VOICE_CACHE / f"{digest}.{'mp3' if kind == 'edge' else 'wav'}"
 
-    def _edge(self, text, tries=EDGE_TRIES):
-        """mp3 bytes of the online voice, or None when it does not answer."""
+    def _edge(self, text, tries=EDGE_TRIES, deadline=None):
+        """mp3 bytes of the online voice, or None when it does not answer
+        within deadline seconds. When it is slow (EDGE_HEDGE) it is asked
+        once more alongside: the first answer wins."""
         if self.edge_ok is None:
             try:
                 import edge_tts  # noqa: F401
@@ -900,17 +945,46 @@ class Speaker:
                     chunks.append(chunk["data"])
             return b"".join(chunks)
 
-        for attempt in range(tries):
-            if self.stopping.is_set():
-                return None
+        limit = deadline or EDGE_DEADLINE[1]
+
+        async def race():
+            loop = asyncio.get_running_loop()
+            end = loop.time() + limit
+            running, started, next_try = set(), 0, loop.time()
             try:
-                data = asyncio.run(asyncio.wait_for(synthesise(), sum(EDGE_TIMEOUT)))
-                if data:
-                    return data
-            except Exception:
-                pass
-            time.sleep(0.4 * (attempt + 1))
-        return None
+                while not self.stopping.is_set():
+                    now = loop.time()
+                    if now >= end:
+                        return None
+                    if started < tries and (not running or now >= next_try):
+                        running.add(asyncio.ensure_future(synthesise()))
+                        started += 1
+                        next_try = now + EDGE_HEDGE
+                    if not running:
+                        return None
+                    wait = end - now
+                    if started < tries:
+                        wait = min(wait, max(0.05, next_try - now))
+                    done, running = await asyncio.wait(
+                        running, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        try:
+                            data = task.result()
+                        except Exception:
+                            data = None
+                        if data:
+                            return data
+                return None
+            finally:
+                for task in running:
+                    task.cancel()
+
+        if self.stopping.is_set():
+            return None
+        try:
+            return asyncio.run(race())
+        except Exception:
+            return None
 
     def _offline(self, text, path):
         """The offline voice (loaded the first time it is needed)."""
@@ -943,7 +1017,8 @@ class Speaker:
                 gone = self.offline_since is not None
                 probe = gone and time.monotonic() - self.offline_since >= EDGE_RETRY_SECONDS
             if not gone or probe:
-                data = self._edge(text, 1 if probe else (EDGE_TRIES if urgent else 2))
+                data = self._edge(text, 1 if probe else (EDGE_TRIES if urgent else 2),
+                                  EDGE_DEADLINE[1 if urgent else 0])
                 if data:
                     self._keep(cached, data)
                     with self.lock:
@@ -986,12 +1061,20 @@ class Speaker:
 
     # -- the workers -----------------------------------------------------
 
-    def _work(self):
+    def _take(self, urgent_only):
+        try:
+            return self.urgent.get_nowait()
+        except queue.Empty:
+            pass
+        return (self.urgent if urgent_only else self.queue).get(timeout=0.3)
+
+    def _work(self, urgent_only=False):
         while not self.stopping.is_set():
             try:
-                _, _, queued, urgent, line = self.queue.get(timeout=0.3)
+                _, _, queued, urgent, line = self._take(urgent_only)
             except queue.Empty:
-                self._make_ahead()
+                if not urgent_only:
+                    self._make_ahead()
                 continue
             # A play line that waited this long would come too late.
             if not urgent and time.monotonic() - queued > PLAY_LINE_STALE:
@@ -1026,7 +1109,7 @@ class Speaker:
             cached = self._cached("edge", text)
             if not cached.is_file():
                 VOICE_CACHE.mkdir(parents=True, exist_ok=True)
-                data = self._edge(text, 1)
+                data = self._edge(text, 2, EDGE_DEADLINE[0])
                 if data:
                     self._keep(cached, data)
         except Exception:
@@ -1056,6 +1139,7 @@ DEFAULTS = {
     "start": 0.0,            # a file: start this many seconds in
     "need_players": 3,       # fewer small people than this in most frames: nothing is said (0: off)
     "wait_kickoff": False,   # set the cameras up first: nothing is said until the operator's Kick-off
+    "scoreboard": True,      # goals from the score on a broadcast's scoreboard graphic
 }
 
 
@@ -1148,7 +1232,16 @@ class LiveMatch:
         self.recent_texts = deque(maxlen=8)
         self.intro_said = False
         self.last_filler_team = None
+        self.last_filler_at = None
         self.last_goal = None         # (seconds, team) of the last goal: the filler talks about it
+        # Goals from the broadcast's scoreboard (src/scoreboard.py).
+        self.board = board_reader.LiveScoreboard()
+        self.board_changes = []       # score changes seen and not said yet
+        self.board_sides = {}         # "home"/"away" -> team, once known
+        self.board_told = False
+        self.board_goal = None        # the last goal from the scoreboard (the Goal button may correct it)
+        self.penalty_for = None       # [seconds, team, kick seconds] after the Penalty button
+        self.replay_said = None       # when the last replay line was said
         self.cue_counts = {"whistle": 0, "crowd_roar": 0}
         self.notes = []
         self.source = None
@@ -1451,7 +1544,8 @@ class LiveMatch:
         if self.speaker is None:
             return
         texts = (["রেফারির বাঁশি, খেলা শুরু!", "শুরু হলো দ্বিতীয়ার্ধের খেলা!"]
-                 + filler.NEUTRAL + filler.AFTER_GOAL + filler.CROWD)
+                 + filler.NEUTRAL + filler.AFTER_GOAL + filler.CROWD
+                 + self.templates.get("replay", []) + self.templates.get("replay_goal", []))
         with self.lock:
             colours = [BENGALI_COLOUR_NAMES.get(c) for c in self.team_colours.values() if c]
         for colour in colours:
@@ -1461,6 +1555,40 @@ class LiveMatch:
         if self.shootouts or self.manual_shootout is not None:
             texts += filler.SHOOTOUT
         self.speaker.prepare(texts)
+        self.speaker.prepare(self._button_lines(), first=True)
+
+    def _button_lines(self):
+        """What the operator's buttons and a goal can say next, for both
+        teams: made first, so a press is answered at once."""
+        with self.lock:
+            colours = dict(self.team_colours)
+        now = self.clock
+        texts = []
+        names = [player_identity.team_label(colours.get(t)) for t in ("team_a", "team_b")]
+        if all(names):
+            texts.append(f"খেলা শুরু! মুখোমুখি {names[0]} ও {names[1]}।")
+        texts += ["রেফারির বাঁশি, শেষ হলো প্রথমার্ধের খেলা। " + self._score_text(),
+                  "শেষ বাঁশি! খেলা শেষ। " + self._score_text()]
+        for team in ("team_a", "team_b"):
+            if not colours.get(team):
+                continue
+            match = self._light_match(team)
+            base = {"frame": int(now * self.fps), "time": round(now, 2), "players": [],
+                    "confidence": 1.0, "source": "operator", "team": team,
+                    "team_colour": colours[team], "minute": self.minute(now)}
+            for action, kind in OPERATOR_TEMPLATES.items():
+                texts += self._texts(dict(base, type=action, template_type=kind), match)
+            # The next goal of this team, with the score after it.
+            score = dict(self.score)
+            score[team] += 1
+            goal = dict(base, type="goal", score=f"{score['team_a']}-{score['team_b']}",
+                        side="home" if team == "team_a" else "away")
+            for kind in ("goal_celebration", "penalty_goal"):
+                texts += [t for t in self._texts(dict(goal, template_type=kind), match)
+                          if "মিনিটে" not in t]
+        home, away = self.board.score
+        texts += self._board_goal_texts((home + 1, away)) + self._board_goal_texts((home, away + 1))
+        return texts
 
     def _sound_chunk(self, at, data):
         self.publish_bytes(b"\x02" + struct.pack("<d", at) + data)
@@ -1527,6 +1655,7 @@ class LiveMatch:
         if self.fresh_camera:
             self._restart_people_model()
             self._start_tracks_over()
+            self.board = board_reader.LiveScoreboard()
         elif self.frame_shape is not None and frame.shape[:2] != self.frame_shape:
             self._start_tracks_over()     # the phone was turned: a tall picture became wide, or back
         self.frame_shape = frame.shape[:2]
@@ -1590,6 +1719,11 @@ class LiveMatch:
             top = grass_top(frame)
             with self.lock:
                 self.grass_top[index] = top
+        if self.settings["scoreboard"]:
+            changes = self.board.feed(at, frame)
+            if changes:
+                with self.lock:
+                    self.board_changes.extend(changes)
         # Every person found (also those the tracker does not keep): how tall.
         self.watch.frame(at, frame, [(d[1][3] - d[1][1]) / height for d in detections],
                          self.source.last_wall if self.source else None, ball is not None)
@@ -2125,6 +2259,9 @@ class LiveMatch:
 
     def _look(self, final):
         now = self.clock
+        # A change of the score is said whatever the camera shows just then
+        # (the broadcast cuts to the crowd after a goal).
+        self._board_goals(now)
         if self._watch_picture(now) != "ok" or self.frames_done == 0 or self.cut:
             return                      # no match in the picture: nothing is said
         if self.waiting():
@@ -2230,12 +2367,55 @@ class LiveMatch:
                     continue
                 if self.lines and now - self.lines[-1]["said_at"] < PLAY_GAP:
                     continue
+            if kind in ("penalty_kick", "freekick", "throw_in") and self.last_goal is not None \
+                    and self.last_goal[0] >= at - 2.0:
+                continue                # the goal that came from it was said already
+            if kind in RESTARTS and self.last_goal is not None \
+                    and 0 <= at - self.last_goal[0] <= SET_PIECE_AFTER_GOAL_SECONDS:
+                continue                # after a goal: celebration, replays, then the kick-off
+            if self._in_replay(at, now):
+                continue                # the broadcast shows a moment again
             if kind == "goal":
                 self._count_goal(event)
             self._say(event, match, now)
 
+        if self._replay_line(now):
+            return
         if self.settings["filler"] and not final:
             self._fill_silence(match, now)
+
+    def _replays(self, now):
+        """[start, end] of the stretches the scoreboard was out of view
+        long enough to be a replay (end: now while it goes on)."""
+        found = []
+        for start, end in list(self.board.hidden):
+            end = now if end is None else end
+            if REPLAY_SECONDS <= end - start <= REPLAY_LONGEST:
+                found.append((start, end))
+        return found
+
+    def _in_replay(self, seconds, now):
+        return any(start - 0.5 <= seconds <= end + 0.5 for start, end in self._replays(now))
+
+    def _replay_line(self, now):
+        """A replay began (the scoreboard went out of view): said once.
+        True while it goes on (no filler line over it)."""
+        if not self.board.found or not self.board.hidden:
+            return False
+        start, end = self.board.hidden[-1]
+        if end is not None or now - start < REPLAY_SECONDS or now - start > REPLAY_LONGEST:
+            return False
+        if self.replay_said is not None and self.replay_said >= start:
+            return True                 # said already; no filler over the replay either
+        self.replay_said = now
+        if self.lines and now - self.lines[-1]["said_at"] < 2.0:
+            return True                 # something was just said: no replay line on top of it
+        goal = self.last_goal is not None and 0 <= start - self.last_goal[0] <= REPLAY_AFTER_GOAL
+        event = {"frame": int(now * self.fps), "time": round(now, 2), "type": "replay",
+                 "template_type": "replay_goal" if goal else "replay", "players": [],
+                 "confidence": 0.8, "source": "scoreboard"}
+        self._say(event, self._light_match(), now)
+        return True
 
     def _set_pieces(self, match, speed, known_until, make):
         """Free kicks from the picture alone: everybody stood still, then
@@ -2251,6 +2431,15 @@ class LiveMatch:
 
         found = []
         for seconds in penalty_kicks.set_pieces(speed, quiet):
+            penalty = self.penalty_for
+            if penalty is not None and 0 <= seconds - penalty[0] <= PENALTY_SECONDS and (
+                    penalty[2] is None or abs(seconds - penalty[2]) <= 3.0):
+                # The operator gave a penalty: the next wait-then-kick is it.
+                penalty[2] = seconds
+                event = make(int(seconds * self.fps), "penalty_kick", [], 0.6, "stillness")
+                event["team"], event["team_colour"] = penalty[1], match.team_colours.get(penalty[1])
+                found.append(event)
+                continue
             kind, team = self._restart_kind(match, seconds)
             if kind == "throw_in":
                 event = make(int(seconds * self.fps), "throw_in", [], 0.4, "stillness")
@@ -2314,15 +2503,141 @@ class LiveMatch:
             self.score[team] += 1
             event["score"] = f"{self.score['team_a']}-{self.score['team_b']}"
             event["side"] = "home" if team == "team_a" else "away"
+        self._prepare_voice()            # the next goal's score sentence
 
-    def _ball_team_near(self, match, now):
+    # -- the scoreboard --------------------------------------------------
+
+    def _board_goals(self, now):
+        with self.lock:
+            changes, self.board_changes = self.board_changes, []
+        if self.board.found and not self.board_told:
+            self.board_told = True
+            self.note("Scoreboard found on the picture: goals are counted from its score. "
+                      "If a goal goes to the wrong team, press Goal for the right one.")
+        for change in changes:
+            if self.cut or self.waiting():
+                continue                # not kicked off yet: nothing is said
+            self._board_goal(change, now)
+
+    def _board_goal(self, change, now):
+        """One change of the score on the scoreboard: a goal. Not counted
+        again when the Goal button (or the crowd) gave it just before. The
+        board's sides are only known once the operator's Goal, a penalty
+        or the board's colours tie one to a team; until then the line names
+        no team and says the score as the board shows it."""
+        side, at = change["side"], change["time"]
+        earlier = next((e for e in reversed(self.events) if e["type"] == "goal"
+                        and e.get("board") is None and e.get("team") in self.score
+                        and 0 <= at - e["time"] <= BOARD_LINK_SECONDS), None)
+        if earlier is not None:
+            earlier["board"] = side
+            self._learn_side(side, earlier["team"])
+            return
+        match, _ = self._snapshot(now)
+        team, sure = self._board_team(change, match)
+        event = {"frame": int(at * self.fps), "time": round(at, 2), "type": "goal",
+                 "players": [], "confidence": 0.95 if sure else 0.7, "source": "scoreboard",
+                 "board": side, "team_sure": sure}
+        if team:
+            event.update(team=team, team_colour=match.team_colours.get(team))
+        penalty = self.penalty_for
+        from_penalty = (penalty is not None and team == penalty[1]
+                        and 0 <= at - penalty[0] <= PENALTY_SECONDS)
+        if from_penalty:
+            self.penalty_for = None
+        self._count_goal(event)
+        self.board_goal = event
+        text = None
+        if team and sure:
+            event["template_type"] = "penalty_goal" if from_penalty else "goal_celebration"
+        else:
+            text = self._pick(self._board_goal_texts(change["score"]))
+        self._say(event, self._light_match(), now, text)
+
+    def _board_goal_texts(self, score):
+        ending = (f" স্কোরবোর্ডে এখন {player_identity.bengali_number(score[0])}-"
+                  f"{player_identity.bengali_number(score[1])}।")
+        return [t + ending for t in self.templates.get("goal_board", [])]
+
+    def _board_team(self, change, match):
+        """(team, sure) for the side of the board that changed."""
+        side = change["side"]
+        if side in self.board_sides:
+            return self.board_sides[side], True
+        penalty = self.penalty_for
+        if penalty is not None and 0 <= change["time"] - penalty[0] <= PENALTY_SECONDS:
+            self._learn_side(side, penalty[1])
+            return penalty[1], True
+        mapping = rules.scoring_teams(match, [change])
+        if mapping.get(side) in self.score:
+            self._learn_side(side, mapping[side])
+            return mapping[side], True
+        # A guess: the team given a corner or a free kick just before, or
+        # the team on the ball.
+        buttons = [e for e in self.events if e.get("source") == "operator"
+                   and e["type"] in ("corner_kick", "freekick") and e.get("team") in self.score
+                   and 0 <= change["time"] - e["time"] <= BUTTON_TEAM_SECONDS]
+        if buttons:
+            return buttons[-1]["team"], False
+        # Nothing to go by: the board's left side is taken to be the first
+        # team (the Goal button corrects it).
+        return (self._ball_team_near(match, change["time"], seconds=20.0)
+                or ("team_a" if side == "home" else "team_b")), False
+
+    def _learn_side(self, side, team):
+        if team not in ("team_a", "team_b"):
+            return
+        other_side = "away" if side == "home" else "home"
+        self.board_sides = {side: team,
+                            other_side: "team_b" if team == "team_a" else "team_a"}
+
+    def _board_goal_fixed(self, event, now):
+        """The operator pressed Goal soon after a goal from the scoreboard:
+        the same goal. Its team is now known (and moved if it was given to
+        the other one). The line to say ("" for none), or None when there
+        was no such goal."""
+        recent = self.board_goal
+        if recent is None or recent.get("confirmed") or \
+                not 0 <= now - recent["time"] <= BOARD_LINK_SECONDS:
+            return None
+        team = event["team"]
+        recent["confirmed"] = True
+        self._learn_side(recent["board"], team)
+        event["board"] = recent["board"]
+        name = self._team_words(team)
+        if recent.get("team") == team:
+            event["type"] = "goal_confirmed"
+            if recent.get("team_sure"):
+                self.note("That goal was already counted from the scoreboard.")
+                return ""
+            return f"{name}ের গোল! " + self._score_text()
+        old = recent.get("team")
+        if old in self.score and self.score[old] > 0:
+            self.score[old] -= 1
+        self.score[team] += 1
+        recent["team"] = team
+        event["type"] = "goal_fixed"
+        self.last_goal = (recent["time"], team)
+        self._prepare_voice()
+        return f"গোলটি করেছে {name}! " + self._score_text()
+
+    def _team_words(self, team):
+        """"লাল জার্সির দল", or the first/second team before kits are known."""
+        with self.lock:
+            colour = self.team_colours.get(team)
+        if colour:
+            return player_identity.team_label(colour)
+        return "প্রথম দল" if team == "team_a" else "দ্বিতীয় দল"
+
+    def _ball_team_near(self, match, now, seconds=None):
         """The team on the ball in the last few seconds, from the player
         nearest the ball in each frame it was seen (looser than a touch,
         which needs the ball at one player's feet): None when unclear."""
         votes = Counter()
-        first = int((now - filler.LOOK_BACK) * self.fps)
+        first = int((now - (seconds or filler.LOOK_BACK)) * self.fps)
+        last = int(now * self.fps)
         for frame in match.ball_detected:
-            if frame < first or frame not in match.ball:
+            if frame < first or frame > last or frame not in match.ball:
                 continue
             bx, by = match.ball[frame][:2]
             best = None
@@ -2339,7 +2654,7 @@ class LiveMatch:
         if sum(votes.values()) < max(3, NEAR_BALL_SECONDS * self.fps):
             return None
         team, count = votes.most_common(1)[0]
-        return team if count >= filler.KEEP_SHARE * sum(votes.values()) else None
+        return team if count >= NEAR_BALL_SHARE * sum(votes.values()) else None
 
     def _fill_silence(self, match, now):
         """fill_commentary.py, live: a short line when nothing was said
@@ -2366,11 +2681,16 @@ class LiveMatch:
             text = filler.pick(filler.CROWD, recent, self.rng)
         else:
             touches = sorted(play_reliable(match), key=lambda t: t.start)
-            team = filler.ball_team(touches, self.fps, now)[0] or self._ball_team_near(match, now)
+            touch_team = filler.ball_team(touches, self.fps, now)[0]
+            team = touch_team or self._ball_team_near(match, now)
             if team and colours.get(team):
-                options = (filler.CHANGE if self.last_filler_team
-                           and self.last_filler_team != team else filler.KEEPING)
-                self.last_filler_team = team
+                # "Won the ball!" only when the touches show it and the
+                # other team had the ball just before; else a calmer line.
+                won = (touch_team is not None and self.last_filler_team not in (None, team)
+                       and self.last_filler_at is not None
+                       and now - self.last_filler_at <= CHANGE_LINE_SECONDS)
+                options = filler.CHANGE if won else filler.KEEPING
+                self.last_filler_team, self.last_filler_at = team, now
                 text = filler.pick(options, recent, self.rng, team=colours[team])
             else:
                 team = None
@@ -2388,11 +2708,7 @@ class LiveMatch:
     def _say(self, event, match, now, text=None):
         event["minute"] = self.minute(event["time"])
         if text is None:
-            for _ in range(4):
-                text = player_identity.commentary(
-                    [event], {}, match.teams, self.templates, self.rng)[0][1]
-                if text is None or text not in self.recent_texts:
-                    break
+            text = self._pick(self._texts(event, match))
         self.events.append(event)
         if not text:
             return
@@ -2412,9 +2728,52 @@ class LiveMatch:
         }
         self.lines.append(line)
         self.publish_json({"type": "line", "line": line})
-        low = event["type"] in PLAY_TYPES
+        low = event["type"] in PLAY_TYPES or event["type"] == "replay"
         if self.speaker is not None and not (low and self.speaker.backlog() >= SPEECH_BACKLOG):
             self.speaker.say(line, urgent=not low)
+
+    def _texts(self, event, match):
+        """Every line the templates give for this event (one per template)."""
+        kind = event.get("template_type", event["type"])
+        event.setdefault("minute", self.minute(event["time"]))
+        texts = []
+        for template in self.templates.get(kind, []):
+            text = player_identity.commentary([event], {}, match.teams, {kind: [template]},
+                                              self.rng)[0][1]
+            if text and text not in texts:
+                texts.append(text)
+        if not texts and event.get("team") in ("team_a", "team_b") and not event.get("team_colour"):
+            # A button pressed before the kits are known: "the first team".
+            slots = {"team": self._team_words(event["team"]),
+                     "minute": player_identity.bengali_number(event["minute"])}
+            for template in self.templates.get(kind, []):
+                try:
+                    text = player_identity._bengali_joins(template.format(**slots))
+                except (KeyError, IndexError):
+                    continue
+                if text not in texts:
+                    texts.append(text)
+        return texts
+
+    def _pick(self, texts):
+        """One of the lines, not one said lately; one whose voice is made
+        already when there is one (it is said at once)."""
+        fresh = [t for t in texts if t not in self.recent_texts] or list(texts)
+        if not fresh:
+            return None
+        ready = [t for t in fresh if self.speaker is not None and self.speaker.ready(t)]
+        return self.rng.choice(ready or fresh)
+
+    def _light_match(self, team=None):
+        """The match as the templates need it for a team-level line."""
+        with self.lock:
+            teams = {tid: dict(d) for tid, d in self.teams.items()}
+            colours = dict(self.team_colours)
+        if colours.get(team):
+            # "a player in orange", also when nobody of that team is tracked yet.
+            teams[-1] = {"team": team, "role": "player", "team_colour": colours[team]}
+        return rules.MatchData(fps=self.fps, tracks={}, teams=teams, ball={},
+                               team_colours=colours, ball_detected=set())
 
     def _spoken(self, line, name, took):
         line["audio"] = f"/live/{self.id}/audio/{name}"
@@ -2436,14 +2795,8 @@ class LiveMatch:
         state = self.picture_state()
         if action not in ("pause", "resume", "undo_goal") and state in ("none", "blank", "frozen"):
             raise ValueError(HOLD[state].replace("commentary is on hold", "nothing is said"))
-        with self.lock:
-            teams = {tid: dict(d) for tid, d in self.teams.items()}
-            colours = dict(self.team_colours)
-        if colours.get(team):
-            # "a player in orange", also when nobody of that team is tracked yet.
-            teams[-1] = {"team": team, "role": "player", "team_colour": colours[team]}
-        match = rules.MatchData(fps=self.fps, tracks={}, teams=teams, ball={},
-                                team_colours=colours, ball_detected=set())
+        match = self._light_match(team)
+        colours = match.team_colours
         event = {"frame": int(now * self.fps), "time": round(now, 2), "players": [],
                  "confidence": 1.0, "source": "operator"}
         text = None
@@ -2496,16 +2849,23 @@ class LiveMatch:
                 raise ValueError("this needs a team")
             event.update(type=action, team=team, team_colour=colours.get(team))
             if action == "goal":
-                event["template_type"] = "goal_celebration"
-                self._count_goal(event)
-            elif action == "penalty":
-                event["template_type"] = "penalty_kick"
+                # Counted already from the scoreboard a moment ago? Then this
+                # only tells (or corrects) whose goal it was.
+                text = self._board_goal_fixed(event, now)
+                if text is None:
+                    event["template_type"] = "goal_celebration"
+                    self._count_goal(event)
+            else:
+                event["template_type"] = OPERATOR_TEMPLATES[action]
+                if action == "penalty":
+                    self.penalty_for = [now, team, None]
         elif action == "undo_goal":
             taken_back = team in self.score and self.score[team] > 0
             if taken_back:
                 self.score[team] -= 1
             event.update(type="undo_goal", team=team)
             self.last_goal = None
+            self._prepare_voice()
             # Said only when there was a goal to take back.
             text = ("গোলটি বাতিল হলো! " + self._score_text()) if taken_back else ""
         else:
