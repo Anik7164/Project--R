@@ -536,6 +536,23 @@ async def match_mic(request: Request):
     return {"ok": True}
 
 
+@app.post("/api/match/settings")
+async def match_settings(request: Request):
+    """Settings changed while the match runs: voice, speaker, boxes on the
+    picture, players needed (the others wait for the next Start)."""
+    need_operator(request)
+    match = hub.match
+    if match is None or match.state not in ("starting", "running"):
+        raise HTTPException(409, "No match is running.")
+    body = await request.json()
+    try:
+        changed = match.set_settings({k: body[k] for k in ("voice", "speaker", "boxes", "need_players")
+                                      if k in body})
+    except (TypeError, ValueError) as error:
+        raise HTTPException(400, str(error))
+    return {"ok": True, "changed": changed}
+
+
 @app.post("/api/camera/selection")
 async def camera_selection(request: Request):
     """Which devices the operator has chosen for camera 1, 2 and 3 now: an

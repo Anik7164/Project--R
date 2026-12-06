@@ -45,9 +45,12 @@ sys.path.insert(0, str(ROOT / "src"))
 import project_cache  # noqa: E402,F401  keeps downloads/caches in <project>/.cache
 
 import asyncio  # noqa: E402
+import hashlib  # noqa: E402
+import itertools  # noqa: E402
 import json  # noqa: E402
 import queue  # noqa: E402
 import random  # noqa: E402
+import shutil  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
 import threading  # noqa: E402
@@ -73,6 +76,23 @@ TICK = 2.0               # seconds between two looks at the match
 WINDOW = 240.0           # seconds of play the rules look at
 WINDOW_EDGE = 15.0       # events this close to the window's start are cut off ones
 TEAM_REFIT_SECONDS = 30.0
+MAX_QUICK_VOTES = 2000   # players with a team from their kit before the next refit
+QUICK_VOTES = 2          # kit samples that give a new player a team
+NEAR_BALL_HEIGHTS = 1.5  # the ball this near a player's feet (in his heights): his team's ball
+NEAR_BALL_SECONDS = 0.5  # ... in this much of the last few seconds at least
+GRASS_EVERY = 3          # every this many analysed frames: where the grass begins (throw-ins)
+RESTART_LOOK_BEFORE = 3.0    # seconds before play went on that say where the ball was
+RESTART_LOOK_AFTER = 0.5
+WIDE_SHOT_HEIGHT = 0.2   # players at most this tall (share of the picture): a wide shot
+THROW_IN_EDGE = 0.06     # the ball this near the top of the grass or the picture's bottom: a touchline
+THROW_IN_SHARE = 0.6     # ... in this share of the frames it was seen: a throw-in
+FOUL_BEFORE_RESTART_SECONDS = 25.0   # a player went down this long before the restart: a foul
+FIRST_FIT_SAMPLES = 300  # kit samples before the teams are first named (a few seconds of play)
+NAME_CHANGE_FITS = 3     # a team's kit name changes only when the new one comes out this many fits in a row
+# Kit names the camera mixes up: a team called one of them keeps it.
+NEAR_COLOURS = {frozenset(pair) for pair in [
+    ("red", "orange"), ("red", "pink"), ("orange", "yellow"), ("blue", "sky blue"),
+    ("sky blue", "white"), ("white", "grey"), ("blue", "purple"), ("grey", "black")]}
 TEAM_SAMPLE_PER_SECOND = 5.0
 MAX_TEAM_SAMPLES = 3000  # frames of kit samples kept (about 10 min)
 STREAM_WIDTH = 960       # picture sent to the browsers
@@ -119,12 +139,12 @@ DEFAULT_SETTLE = 3.0
 # ... and how stale it may be when found (a foul is only known at the
 # free kick; a goal after the huddle).
 MAX_LATE = {"goal": 60.0, "foul": 40.0, "shootout_start": 240.0, "shootout_kick": 25.0,
-            "freekick": 25.0}   # (from a wait: known once play has gone on for a while)
+            "freekick": 25.0, "throw_in": 25.0}   # (from a wait: known once play has gone on for a while)
 DEFAULT_MAX_LATE = 12.0
 # The same event found again by a later look.
 SAME_EVENT = {"goal": 60.0, "possession_spell": 15.0, "shootout_start": 600.0,
               "big_chance": 12.0, "whistle_stop": 12.0, "player_down": 10.0,
-              "freekick": 15.0}
+              "freekick": 15.0, "throw_in": 15.0}
 DEFAULT_SAME_EVENT = 6.0
 # Lines that only describe play give way to anything else.
 PLAY_TYPES = {"pass", "long_pass", "run_with_ball", "tackle_won", "interception",
@@ -134,6 +154,14 @@ SET_PIECE_SHOOTOUT_SECONDS = 60.0   # no free kick from a wait this close before
 SET_PIECE_AFTER_GOAL_SECONDS = 90.0  # ... nor while the players wait for the kick-off after a goal
 NEUTRAL_SILENCE = 12.0   # a general filler line ("both teams look for a chance") at most this often
 SPEECH_BACKLOG = 2       # play lines are not spoken when this many wait
+SPEECH_WORKERS = 2       # lines made at the same time (a slow one does not hold up the next)
+VOICE_CACHE = project_cache.CACHE / "voice"   # every line said once, ready the next time
+EDGE_RATE = "+10%"       # commentators speak a little faster
+EDGE_TIMEOUT = (4, 8)    # seconds: connecting to the online voice, waiting for its sound
+EDGE_TRIES = 3           # for a line that matters (2 for a play line)
+EDGE_DOWN_LINES = 3      # lines in a row without an answer: the online voice is taken to be gone
+EDGE_RETRY_SECONDS = 60.0    # ... and is tried again this often
+PLAY_LINE_STALE = 6.0    # a play line that waited this long for the voice is left unsaid
 
 
 def clock_text(seconds):
@@ -675,6 +703,21 @@ class _CameraRecorder:
 _WARM = {"lock": threading.Lock(), "parts": None, "error": None}
 
 
+def gpu_precision(device):
+    """The models' arguments for half precision on a GPU (Ultralytics 8.4
+    calls it quantize=16, older ones half=True); nothing on the CPU."""
+    if device == "cpu":
+        return {}
+    try:
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+
+        if "quantize" in DEFAULT_CFG_DICT:
+            return {"quantize": 16}
+    except Exception:
+        pass
+    return {"half": True}
+
+
 def warm_up(reid=True):
     """What is slow to load and keeps no state between matches, loaded
     once per server: torch and the GPU, the ball model (first run
@@ -699,9 +742,18 @@ def warm_up(reid=True):
             # One look at an empty picture: the GPU sets itself up now, not
             # on the first frame of the match.
             blank = np.zeros((720, 1280, 3), dtype=np.uint8)
-            ball_model.predict(blank, classes=[ball_id], imgsz=1280, device=device, verbose=False)
+            precision_ok = True
+            try:
+                ball_model.predict(blank, classes=[ball_id], imgsz=1280, device=device,
+                                   verbose=False, **gpu_precision(device))
+            except Exception:           # this GPU or Ultralytics does not take it: full precision
+                precision_ok = False
+                ball_model = YOLO(str(path))
+                ball_model.predict(blank, classes=[ball_id], imgsz=1280, device=device,
+                                   verbose=False)
             parts = {"device": device, "path": path, "ball_model": ball_model,
-                     "ball_id": ball_id, "reid": None, "reid_tried": False}
+                     "ball_id": ball_id, "reid": None, "reid_tried": False,
+                     "precision_ok": precision_ok}
         if reid and not parts["reid_tried"]:
             from reid import load_default as load_reid
 
@@ -731,25 +783,55 @@ def models_ready():
 # Speech
 # ----------------------------------------------------------------------
 
-class Speaker(threading.Thread):
-    """Speaks lines one after another and saves each as a file the
-    browsers fetch. voice: "edge" (online, natural), "mms" (offline) or
-    "off"."""
+class Speaker:
+    """Speaks lines and saves each as a file the browsers fetch. voice:
+    "edge" (online, natural), "mms" (offline) or "off".
 
-    def __init__(self, voice, speaker, folder, on_ready, on_note):
-        super().__init__(daemon=True)
+    Two workers share one queue, so a slow answer from the online voice
+    for one line does not hold up the next; lines that matter (a goal, a
+    card, the operator's buttons) go before the general play lines. Every
+    line said once is kept in .cache/voice, so the same words are ready at
+    once the next time, and the general lines are made ahead while the
+    voice has nothing to do (prepare()).
+
+    One voice for the whole match: when the online voice does not answer,
+    a play line is left unsaid (it is still shown) rather than said in
+    another voice. Only a line that matters is said in the offline voice
+    then, and only after EDGE_TRIES tries. After EDGE_DOWN_LINES lines in a
+    row without an answer the internet is taken to be gone: the offline
+    voice takes over until the online one answers again."""
+
+    def __init__(self, voice, speaker, folder, on_ready, on_note, workers=SPEECH_WORKERS):
         self.voice_name, self.speaker_name = voice, speaker
         self.folder, self.on_ready, self.on_note = folder, on_ready, on_note
-        self.queue = queue.Queue()
-        self.voice = None
+        self.queue = queue.PriorityQueue()
+        self.order = itertools.count()
         self.stopping = threading.Event()
+        self.lock = threading.Lock()
+        self.mms_lock = threading.Lock()
+        self.mms = None
+        self.mms_failed = False
+        self.edge_ok = None          # can edge_tts be imported (None: not tried yet)
+        self.misses = 0              # lines in a row the online voice did not answer
+        self.offline_since = None    # the online voice is taken to be gone since then
+        self.told_miss = False
+        self.busy = 0                # lines being made now
+        self.making_ahead = False
+        self.ahead = []              # texts to make before they are needed
+        self.threads = [threading.Thread(target=self._work, daemon=True) for _ in range(workers)]
+
+    # -- what the match calls --------------------------------------------
+
+    def start(self):
+        for thread in self.threads:
+            thread.start()
 
     def backlog(self):
-        return self.queue.qsize()
+        return self.queue.qsize() + self.busy
 
-    def say(self, line):
+    def say(self, line, urgent=False):
         if self.voice_name != "off":
-            self.queue.put(line)
+            self.queue.put((0 if urgent else 1, next(self.order), time.monotonic(), urgent, line))
 
     def drop(self):
         """Forget the lines not spoken yet."""
@@ -759,82 +841,199 @@ class Speaker(threading.Thread):
         except queue.Empty:
             pass
 
-    def _load(self):
+    def prepare(self, texts):
+        """Lines likely to be said (the general play lines): made while the
+        voice has nothing else to do, so they are ready at once."""
+        with self.lock:
+            known = set(self.ahead)
+            self.ahead.extend(t for t in texts if t and t not in known)
+
+    def set_voice(self, voice=None, speaker=None):
+        """The operator chose another voice or speaker during the match."""
+        with self.lock:
+            if voice:
+                self.voice_name = voice
+            if speaker:
+                self.speaker_name = speaker
+            self.misses, self.offline_since, self.told_miss = 0, None, False
+        if self.voice_name == "off":
+            self.drop()
+
+    # -- the voices ------------------------------------------------------
+
+    def _edge_voice(self):
         import speak_commentary as speech
 
-        self.speech = speech
-        if self.voice_name == "edge":
+        return speech.EDGE_VOICES.get(self.speaker_name, self.speaker_name)
+
+    def _cached(self, kind, text):
+        name = f"{kind}-{self._edge_voice() if kind == 'edge' else 'mms'}-{text}"
+        digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:20]
+        return VOICE_CACHE / f"{digest}.{'mp3' if kind == 'edge' else 'wav'}"
+
+    def _edge(self, text, tries=EDGE_TRIES):
+        """mp3 bytes of the online voice, or None when it does not answer."""
+        if self.edge_ok is None:
             try:
                 import edge_tts  # noqa: F401
-                return "edge"
+                self.edge_ok = True
             except ImportError:
-                self.on_note("The edge voice needs: pip install edge-tts. Using the offline voice.")
-        try:
-            self.mms = speech.MmsVoice()
-            return "mms"
-        except Exception as error:
-            self.on_note(f"No voice available ({type(error).__name__}: {error}). "
-                         "Lines are shown without speech.")
+                self.edge_ok = False
+                self.on_note("The natural voice needs: pip install edge-tts. "
+                             "Using the offline voice.")
+        if not self.edge_ok:
             return None
-
-    def _edge(self, text):
         import edge_tts
 
-        voice = self.speech.EDGE_VOICES.get(self.speaker_name, self.speaker_name)
+        voice = self._edge_voice()
 
         async def synthesise():
+            try:
+                talk = edge_tts.Communicate(text, voice, rate=EDGE_RATE,
+                                            connect_timeout=EDGE_TIMEOUT[0],
+                                            receive_timeout=EDGE_TIMEOUT[1])
+            except TypeError:            # an older edge-tts
+                talk = edge_tts.Communicate(text, voice, rate=EDGE_RATE)
             chunks = []
-            async for chunk in edge_tts.Communicate(text, voice, rate="+10%").stream():
+            async for chunk in talk.stream():
                 if chunk["type"] == "audio":
                     chunks.append(chunk["data"])
             return b"".join(chunks)
 
-        for attempt in range(2):
+        for attempt in range(tries):
+            if self.stopping.is_set():
+                return None
             try:
-                data = asyncio.run(synthesise())
+                data = asyncio.run(asyncio.wait_for(synthesise(), sum(EDGE_TIMEOUT)))
                 if data:
                     return data
             except Exception:
-                time.sleep(0.5)
+                pass
+            time.sleep(0.4 * (attempt + 1))
         return None
 
-    def run(self):
-        kind = None
+    def _offline(self, text, path):
+        """The offline voice (loaded the first time it is needed)."""
+        with self.mms_lock:
+            if self.mms is None and not self.mms_failed:
+                try:
+                    import speak_commentary as speech
+
+                    self.mms = speech.MmsVoice()
+                except Exception as error:
+                    self.mms_failed = True
+                    self.on_note(f"No offline voice ({type(error).__name__}: {error}).")
+            if self.mms is None:
+                return False
+            import speak_commentary as speech
+
+            speech.write_wav(path, self.mms(text))
+            return True
+
+    def _make(self, text, urgent):
+        """A file with the line spoken, from the cache when it was said
+        before: (path, kind), or (None, None) when it stays unsaid."""
+        wanted = "mms" if self.voice_name == "mms" else "edge"
+        cached = self._cached(wanted, text)
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached, wanted
+        VOICE_CACHE.mkdir(parents=True, exist_ok=True)
+        if wanted == "edge":
+            with self.lock:
+                gone = self.offline_since is not None
+                probe = gone and time.monotonic() - self.offline_since >= EDGE_RETRY_SECONDS
+            if not gone or probe:
+                data = self._edge(text, 1 if probe else (EDGE_TRIES if urgent else 2))
+                if data:
+                    self._keep(cached, data)
+                    with self.lock:
+                        if self.offline_since is not None:
+                            self.on_note("The natural voice answers again.")
+                        self.misses, self.offline_since = 0, None
+                    return cached, "edge"
+                self._missed()
+            with self.lock:
+                gone = self.offline_since is not None
+            if not urgent and not gone:
+                return None, None        # a play line in another voice: better unsaid
+        cached = self._cached("mms", text)
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached, "mms"
+        if self._offline(text, cached):
+            return cached, "mms"
+        return None, None
+
+    def _missed(self):
+        with self.lock:
+            self.misses += 1
+            if self.offline_since is not None:
+                self.offline_since = time.monotonic()      # try again a minute from now
+            elif self.misses >= EDGE_DOWN_LINES:
+                self.offline_since = time.monotonic()
+                self.on_note("The natural voice does not answer (is the internet on?): the "
+                             "offline voice speaks until it answers again.")
+            elif not self.told_miss:
+                self.told_miss = True
+                self.on_note("The natural voice did not answer in time for a line. Play lines "
+                             "it misses are shown but not said; goals, cards and your buttons "
+                             "are then said in the offline voice.")
+
+    @staticmethod
+    def _keep(path, data):
+        temporary = path.with_name(f"{path.stem}.{threading.get_ident()}.part")
+        temporary.write_bytes(data)
+        temporary.replace(path)
+
+    # -- the workers -----------------------------------------------------
+
+    def _work(self):
         while not self.stopping.is_set():
             try:
-                line = self.queue.get(timeout=0.3)
+                _, _, queued, urgent, line = self.queue.get(timeout=0.3)
             except queue.Empty:
+                self._make_ahead()
                 continue
-            if self.voice is None:
-                kind = self._load()
-                self.voice = kind or False
-            if not kind:
+            # A play line that waited this long would come too late.
+            if not urgent and time.monotonic() - queued > PLAY_LINE_STALE:
                 continue
+            with self.lock:
+                self.busy += 1
             started = time.monotonic()
             try:
+                path, kind = self._make(line["text"], urgent)
+                if path is None or self.voice_name == "off":
+                    continue
                 self.folder.mkdir(parents=True, exist_ok=True)
-                name = None
-                if kind == "edge":
-                    data = self._edge(line["text"])
-                    if data:
-                        name = f"{line['id']}.mp3"
-                        (self.folder / name).write_bytes(data)
-                    else:
-                        if not hasattr(self, "mms"):
-                            self.on_note("The online voice did not answer; using the offline voice "
-                                         "for the lines it misses.")
-                            try:
-                                self.mms = self.speech.MmsVoice()
-                            except Exception:
-                                self.mms = None
-                        if self.mms is None:
-                            continue
-                if name is None:
-                    name = f"{line['id']}.wav"
-                    self.speech.write_wav(self.folder / name, self.mms(line["text"]))
+                name = f"{line['id']}{path.suffix}"
+                shutil.copyfile(path, self.folder / name)
                 self.on_ready(line, name, time.monotonic() - started)
             except Exception as error:
                 self.on_note(f"Speech failed for one line ({type(error).__name__}: {error}).")
+            finally:
+                with self.lock:
+                    self.busy -= 1
+
+    def _make_ahead(self):
+        """One general line made while the voice is idle."""
+        if self.voice_name != "edge" or self.offline_since is not None:
+            return
+        with self.lock:
+            if not self.ahead or self.busy or self.making_ahead:
+                return
+            text = self.ahead.pop(0)
+            self.making_ahead = True
+        try:
+            cached = self._cached("edge", text)
+            if not cached.is_file():
+                VOICE_CACHE.mkdir(parents=True, exist_ok=True)
+                data = self._edge(text, 1)
+                if data:
+                    self._keep(cached, data)
+        except Exception:
+            pass
+        finally:
+            with self.lock:
+                self.making_ahead = False
 
 
 # ----------------------------------------------------------------------
@@ -875,6 +1074,8 @@ def same_camera(one, other):
 
 
 class LiveMatch:
+    precision = {}               # half precision (set when the models load on a GPU)
+
     def __init__(self, spec, settings, publish_json, publish_bytes, second=None, others=None):
         self.spec = spec
         # Cameras 2 and 3: shown and can go on air, not analysed.
@@ -920,11 +1121,14 @@ class LiveMatch:
         self.tracks = {}
         self.ball = {}
         self.ball_detected = set()
+        self.grass_top = {}           # frame -> top of the grass (share of the picture height)
+        self.quick_votes = defaultdict(Counter)   # track -> kit votes before its team is decided
         self.role_votes = defaultdict(Counter)
         self.samples = deque()
         self.sample_count = Counter()
         self.teams = {}               # track id -> decision of identify_teams
         self.team_colours = {}        # team -> colour name
+        self.name_votes = {}          # team -> (new kit name, fits in a row it came out)
         self.colour_overrides = {}
         self.classifier = None
         self.last_fit = None
@@ -1003,6 +1207,7 @@ class LiveMatch:
             self.speaker = Speaker(self.settings["voice"], self.settings["speaker"],
                                    self.folder / "audio", self._spoken, self.note)
             self.speaker.start()
+            self._prepare_voice()
             analyser = threading.Thread(target=self._analyse_loop, daemon=True)
             analyser.start()
             # "Live" is only said once a picture has really arrived and been looked at.
@@ -1124,6 +1329,8 @@ class LiveMatch:
         warm = warm_up(bool(self.settings["reid"]))
         self.tp, self.bt, self.overlaps_other = track_players, ball_tracking, overlaps_other
         self.device = warm["device"]
+        # Half precision on the GPU: the same boxes, a good deal faster.
+        self.precision = gpu_precision(self.device) if warm.get("precision_ok", True) else {}
         if self.device == "cpu":
             self.note("No GPU found: running on the CPU, far slower than the match.")
         path = warm["path"]
@@ -1202,6 +1409,59 @@ class LiveMatch:
         if mic:
             self.note(f"Listening to {mic} from now on.")
 
+    def set_settings(self, changes):
+        """Settings the operator changes while the match runs: the voice,
+        the speaker, the boxes on the picture, the players needed. The
+        frames analysed per second and the players model stay as they were
+        at Start (the match's frame numbers are built on them). Returns the
+        names of the settings changed."""
+        changed = []
+        voice, speaker = changes.get("voice"), changes.get("speaker")
+        if voice is not None and voice not in ("edge", "mms", "off"):
+            raise ValueError("unknown voice")
+        if speaker is not None and speaker not in ("male", "female"):
+            raise ValueError("unknown speaker")
+        if voice is not None and voice != self.settings["voice"]:
+            self.settings["voice"] = voice
+            changed.append("voice")
+        if speaker is not None and speaker != self.settings["speaker"]:
+            self.settings["speaker"] = speaker
+            changed.append("speaker")
+        if ("voice" in changed or "speaker" in changed) and self.speaker is not None:
+            self.speaker.set_voice(self.settings["voice"], self.settings["speaker"])
+            self._prepare_voice()
+        if "boxes" in changes and bool(changes["boxes"]) != bool(self.settings["boxes"]):
+            self.settings["boxes"] = bool(changes["boxes"])
+            changed.append("boxes")
+        if "need_players" in changes:
+            need = int(changes["need_players"])
+            if need < 0 or need > 20:
+                raise ValueError("players needed: 0 to 20")
+            if need != int(self.settings["need_players"]):
+                self.settings["need_players"] = need
+                if self.watch is not None:
+                    self.watch.need = need
+                changed.append("need_players")
+        return changed
+
+    def _prepare_voice(self):
+        """The general lines, made ahead while the voice is idle, so that
+        a filler line is spoken at once (and the online voice is free for
+        the lines that matter)."""
+        if self.speaker is None:
+            return
+        texts = (["রেফারির বাঁশি, খেলা শুরু!", "শুরু হলো দ্বিতীয়ার্ধের খেলা!"]
+                 + filler.NEUTRAL + filler.AFTER_GOAL + filler.CROWD)
+        with self.lock:
+            colours = [BENGALI_COLOUR_NAMES.get(c) for c in self.team_colours.values() if c]
+        for colour in colours:
+            if colour:
+                texts += [t.format(team=colour) for t in
+                          filler.KEEPING + filler.CHANGE + filler.AFTER_GOAL_TEAM]
+        if self.shootouts or self.manual_shootout is not None:
+            texts += filler.SHOOTOUT
+        self.speaker.prepare(texts)
+
     def _sound_chunk(self, at, data):
         self.publish_bytes(b"\x02" + struct.pack("<d", at) + data)
 
@@ -1213,7 +1473,8 @@ class LiveMatch:
         size = int(self.settings["image_size"])
         for model, key in ((self.people_model, "ours"), (self.coco, "theirs")):
             found = model.predict(frame, imgsz=size, conf=0.35, device=self.device,
-                                  classes=self.people_classes_fn(model), verbose=False)[0]
+                                  classes=self.people_classes_fn(model), verbose=False,
+                                  **self.precision)[0]
             self.probe[key] += len(found.boxes)
         self.probe["frames"] += 1
         if self.probe["frames"] < 8:
@@ -1272,10 +1533,15 @@ class LiveMatch:
         if self.probe is not None:
             self._probe_people_model(frame)
 
-        result = self.people_model.track(
-            source=frame, tracker=str(TRACKER), persist=True,
-            classes=self.people_classes, conf=self.tp.CONFIDENCE, iou=self.tp.NMS_IOU,
-            imgsz=int(self.settings["image_size"]), device=self.device, verbose=False)[0]
+        try:
+            result = self._track_people(frame)
+        except Exception as error:
+            if not self.precision:
+                raise
+            # Half precision does not work here: full precision from now on.
+            self.precision = {}
+            self.note(f"Half precision failed ({type(error).__name__}); using full precision.")
+            result = self._track_people(frame)
         detections = []
         boxes = result.boxes
         if boxes is not None and boxes.id is not None:
@@ -1320,6 +1586,10 @@ class LiveMatch:
             self._commit(*self.held.popleft())
 
         ball = self._find_ball(index, frame, width, warp, cut)
+        if self.frames_done % GRASS_EVERY == 0:
+            top = grass_top(frame)
+            with self.lock:
+                self.grass_top[index] = top
         # Every person found (also those the tracker does not keep): how tall.
         self.watch.frame(at, frame, [(d[1][3] - d[1][1]) / height for d in detections],
                          self.source.last_wall if self.source else None, ball is not None)
@@ -1329,6 +1599,13 @@ class LiveMatch:
             self.overlay = (at, rows, ball, frame.shape[:2])   # drawn on the pictures shown next
         else:
             self._send_picture(at, frame, rows, ball)
+
+    def _track_people(self, frame):
+        return self.people_model.track(
+            source=frame, tracker=str(TRACKER), persist=True,
+            classes=self.people_classes, conf=self.tp.CONFIDENCE, iou=self.tp.NMS_IOU,
+            imgsz=int(self.settings["image_size"]), device=self.device, verbose=False,
+            **self.precision)[0]
 
     # -- the picture shown -----------------------------------------------
 
@@ -1566,6 +1843,7 @@ class LiveMatch:
                         descriptor = None
                     if descriptor is not None:
                         self.sample_count[row["track_id"]] += 1
+                        self._quick_vote(row["track_id"], descriptor)
                     ids.append(row["track_id"])
                     boxes.append(row["box"])
                     descriptors.append(descriptor)
@@ -1575,6 +1853,18 @@ class LiveMatch:
                     for player_id, descriptor in zip(old_ids, old_descriptors):
                         if descriptor is not None:
                             self.sample_count[player_id] -= 1
+
+    def _quick_vote(self, track_id, descriptor):
+        """A player not in the last team fit (new since, e.g. after a camera
+        cut) gets a team from its kit at once, by the fitted colours, so
+        the ball's team is known before the next refit (under self.lock)."""
+        if self.classifier is None or track_id in self.teams:
+            return
+        label = self.classifier.predict(descriptor)[0]
+        if label in ("team_a", "team_b"):
+            self.quick_votes[track_id][label] += 1
+            while len(self.quick_votes) > MAX_QUICK_VOTES:
+                del self.quick_votes[next(iter(self.quick_votes))]
 
     def _flush_tracks(self):
         for tracker_id, player_id in self.stable.flush().items():
@@ -1587,7 +1877,8 @@ class LiveMatch:
         bt = self.bt
         result = self.ball_model.predict(
             frame, classes=[self.ball_id], conf=bt.CONFIDENCE,
-            imgsz=int(self.settings["ball_image_size"]), device=self.device, verbose=False)[0]
+            imgsz=int(self.settings["ball_image_size"]), device=self.device, verbose=False,
+            **self.precision)[0]
         candidates = [(*box, conf) for box, conf in zip(result.boxes.xywh.cpu().tolist(),
                                                         result.boxes.conf.cpu().tolist())]
         if self.selector is None:
@@ -1702,7 +1993,7 @@ class LiveMatch:
             samples = list(self.samples)
             votes = {tid: Counter(v) for tid, v in self.role_votes.items()}
         count = sum(1 for _, _, ds in samples for d in ds if d is not None)
-        if count < MIN_SAMPLES:
+        if count < max(MIN_SAMPLES, FIRST_FIT_SAMPLES if self.classifier is None else 0):
             return
         if self.last_fit is not None and (now - self.last_fit < TEAM_REFIT_SECONDS
                                           or count == self.descriptors_at_fit):
@@ -1730,16 +2021,58 @@ class LiveMatch:
                 for decision in decisions.values():
                     if decision["team"] in flip:
                         decision["team"] = flip[decision["team"]]
-        colours = {**classifier.colours, **self.colour_overrides}
+        colours = {**self._steady_names(classifier.colours), **self.colour_overrides}
         for decision in decisions.values():
             if decision["role"] == "player" and decision["team"] in colours:
                 decision["team_colour"] = colours[decision["team"]]
                 decision["team_colour_bn"] = BENGALI_COLOUR_NAMES.get(colours[decision["team"]])
         with self.lock:
+            before = dict(self.team_colours)
             self.classifier = classifier
             self.teams.update(decisions)
+            for track_id in decisions:
+                self.quick_votes.pop(track_id, None)
             self.team_colours = {t: c for t, c in colours.items() if c}
+            # Players no longer in view keep their team: and its name of now.
+            for decision in self.teams.values():
+                colour = self.team_colours.get(decision.get("team"))
+                if colour and decision.get("role") == "player":
+                    decision["team_colour"] = colour
+                    decision["team_colour_bn"] = BENGALI_COLOUR_NAMES.get(colour)
+            changed = self.team_colours != before
         self.last_fit, self.descriptors_at_fit = now, count
+        if changed:
+            self._prepare_voice()
+
+    def _steady_names(self, found):
+        """The kit names to use after a refit. A team keeps the name it has
+        (camera colours drift: the same orange kit comes out red or orange
+        from one fit to the next, a white one sky blue): a new name only
+        when it came out NAME_CHANGE_FITS fits in a row and is not a near
+        colour of the old one."""
+        names = {}
+        for team, colour in found.items():
+            old = self.team_colours.get(team)
+            if old is None or colour is None or colour == old:
+                self.name_votes.pop(team, None)
+                names[team] = colour or old
+                continue
+            if frozenset((old, colour)) in NEAR_COLOURS:
+                self.name_votes.pop(team, None)
+                names[team] = old
+                continue
+            candidate, times = self.name_votes.get(team, (None, 0))
+            times = times + 1 if candidate == colour else 1
+            self.name_votes[team] = (colour, times)
+            if times >= NAME_CHANGE_FITS:
+                self.name_votes.pop(team, None)
+                names[team] = colour
+            else:
+                names[team] = old
+        values = [c for c in names.values() if c]
+        if len(values) == 2 and values[0] == values[1]:
+            return dict(found)          # both would be called the same: the fresh names
+        return names
 
     def set_colour(self, team, colour):
         if colour not in BENGALI_COLOUR_NAMES or team not in ("team_a", "team_b"):
@@ -1751,6 +2084,7 @@ class LiveMatch:
                 if decision.get("team") == team and decision.get("role") == "player":
                     decision["team_colour"] = colour
                     decision["team_colour_bn"] = BENGALI_COLOUR_NAMES[colour]
+        self._prepare_voice()
 
     # -- every TICK ----------------------------------------------------
 
@@ -1766,13 +2100,21 @@ class LiveMatch:
         first = int(max(0.0, now - WINDOW) * self.fps)
         with self.lock:
             # Old frames are dropped so a full match stays small in memory.
-            for store in (self.tracks, self.ball):
+            for store in (self.tracks, self.ball, self.grass_top):
                 for frame in [f for f in store if f < first]:
                     del store[frame]
             self.ball_detected = {f for f in self.ball_detected if f >= first}
+            teams = {tid: dict(d) for tid, d in self.teams.items()}
+            for tid, votes in self.quick_votes.items():
+                if tid in teams or not votes:
+                    continue
+                label, count = votes.most_common(1)[0]
+                if count >= QUICK_VOTES and count >= 0.75 * sum(votes.values()):
+                    teams[tid] = {"team": label, "role": "player", "quick": True,
+                                  "team_colour": self.team_colours.get(label)}
             match = rules.MatchData(
                 fps=self.fps, tracks=dict(self.tracks),
-                teams={tid: dict(d) for tid, d in self.teams.items()},
+                teams=teams,
                 ball=dict(self.ball), team_colours=dict(self.team_colours),
                 ball_detected=set(self.ball_detected))
         return match, first / self.fps
@@ -1909,10 +2251,61 @@ class LiveMatch:
 
         found = []
         for seconds in penalty_kicks.set_pieces(speed, quiet):
-            event = make(int(seconds * self.fps), "freekick", [], 0.4, "stillness")
-            event["template_type"] = "freekick_restart"    # who and where are not known
+            kind, team = self._restart_kind(match, seconds)
+            if kind == "throw_in":
+                event = make(int(seconds * self.fps), "throw_in", [], 0.4, "stillness")
+                event["template_type"] = "throw_in_restart"
+            else:
+                event = make(int(seconds * self.fps), "freekick", [], 0.4, "stillness")
+                # A player went down just before play stopped: a foul.
+                fouled = any(e["type"] == "player_down"
+                             and 0 <= seconds - e["time"] <= FOUL_BEFORE_RESTART_SECONDS
+                             for e in self.events)
+                event["template_type"] = "foul_restart" if fouled else "freekick_restart"
+            if team and match.team_colours.get(team):
+                event["team"], event["team_colour"] = team, match.team_colours[team]
             found.append(event)
         return found
+
+    def _restart_kind(self, match, seconds):
+        """How play restarted after everybody stood still: ("throw_in",
+        team) when the ball was at a touchline (wide shot: at the top of
+        the grass, or the bottom of the picture), else ("freekick", team).
+        team: the team of the player at the ball as play went on, or None."""
+        fps = self.fps
+        height = float((getattr(self, "frame_shape", None) or (720, 1280))[0])
+        first = int((seconds - RESTART_LOOK_BEFORE) * fps)
+        last = int((seconds + RESTART_LOOK_AFTER) * fps)
+        with self.lock:
+            tops = dict(self.grass_top)
+        near = seen = 0
+        votes = Counter()
+        for frame in range(first, last + 1):
+            if frame not in match.ball_detected or frame not in match.ball:
+                continue
+            x, y = match.ball[frame][:2]
+            players = match.players(frame)
+            heights = [(b[3] - b[1]) / height for _, b in players]
+            if heights and float(np.median(heights)) > WIDE_SHOT_HEIGHT:
+                continue                 # a close-up: the picture's edge is not the touchline
+            top = next((tops[f] for f in sorted(tops, key=lambda f: abs(f - frame))
+                        if abs(f - frame) <= 3 * GRASS_EVERY), None)
+            if top is None:
+                continue
+            seen += 1
+            share = y / height
+            if share <= top + THROW_IN_EDGE or share >= 1.0 - THROW_IN_EDGE:
+                near += 1
+            holder = rules.ball_holder(match, frame)
+            if holder is not None and match.team(holder) in ("team_a", "team_b"):
+                votes[match.team(holder)] += 1
+        kind = "throw_in" if seen >= 2 and near >= THROW_IN_SHARE * seen else "freekick"
+        team = None
+        if votes:
+            team, count = votes.most_common(1)[0]
+            if count < 0.7 * sum(votes.values()):
+                team = None
+        return kind, team
 
     def _count_goal(self, event):
         team = event.get("team")
@@ -1921,6 +2314,32 @@ class LiveMatch:
             self.score[team] += 1
             event["score"] = f"{self.score['team_a']}-{self.score['team_b']}"
             event["side"] = "home" if team == "team_a" else "away"
+
+    def _ball_team_near(self, match, now):
+        """The team on the ball in the last few seconds, from the player
+        nearest the ball in each frame it was seen (looser than a touch,
+        which needs the ball at one player's feet): None when unclear."""
+        votes = Counter()
+        first = int((now - filler.LOOK_BACK) * self.fps)
+        for frame in match.ball_detected:
+            if frame < first or frame not in match.ball:
+                continue
+            bx, by = match.ball[frame][:2]
+            best = None
+            for tid, box in match.players(frame):
+                team = match.team(tid)
+                if team not in ("team_a", "team_b"):
+                    continue
+                tall = max(box[3] - box[1], 1)
+                distance = np.hypot(bx - (box[0] + box[2]) / 2, by - box[3]) / tall
+                if distance <= NEAR_BALL_HEIGHTS and (best is None or distance < best[0]):
+                    best = (distance, team)
+            if best:
+                votes[best[1]] += 1
+        if sum(votes.values()) < max(3, NEAR_BALL_SECONDS * self.fps):
+            return None
+        team, count = votes.most_common(1)[0]
+        return team if count >= filler.KEEP_SHARE * sum(votes.values()) else None
 
     def _fill_silence(self, match, now):
         """fill_commentary.py, live: a short line when nothing was said
@@ -1947,7 +2366,7 @@ class LiveMatch:
             text = filler.pick(filler.CROWD, recent, self.rng)
         else:
             touches = sorted(play_reliable(match), key=lambda t: t.start)
-            team = filler.ball_team(touches, self.fps, now)[0]
+            team = filler.ball_team(touches, self.fps, now)[0] or self._ball_team_near(match, now)
             if team and colours.get(team):
                 options = (filler.CHANGE if self.last_filler_team
                            and self.last_filler_team != team else filler.KEEPING)
@@ -1995,7 +2414,7 @@ class LiveMatch:
         self.publish_json({"type": "line", "line": line})
         low = event["type"] in PLAY_TYPES
         if self.speaker is not None and not (low and self.speaker.backlog() >= SPEECH_BACKLOG):
-            self.speaker.say(line)
+            self.speaker.say(line, urgent=not low)
 
     def _spoken(self, line, name, took):
         line["audio"] = f"/live/{self.id}/audio/{name}"
@@ -2082,10 +2501,13 @@ class LiveMatch:
             elif action == "penalty":
                 event["template_type"] = "penalty_kick"
         elif action == "undo_goal":
-            if team in self.score and self.score[team] > 0:
+            taken_back = team in self.score and self.score[team] > 0
+            if taken_back:
                 self.score[team] -= 1
-            event["type"] = "undo_goal"
+            event.update(type="undo_goal", team=team)
             self.last_goal = None
+            # Said only when there was a goal to take back.
+            text = ("গোলটি বাতিল হলো! " + self._score_text()) if taken_back else ""
         else:
             raise ValueError(f"unknown action {action!r}")
         self._say(event, match, now, text)
@@ -2173,6 +2595,22 @@ class LiveMatch:
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError as error:
             print("[live] could not save the session:", error)
+
+
+def grass_top(frame):
+    """Where the grass begins from the top of the picture, as a share of
+    its height (the far touchline in a wide shot), or None when the
+    picture shows little grass."""
+    small = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    green = ((hsv[..., 0] >= 30) & (hsv[..., 0] <= 90) & (hsv[..., 1] >= 40)
+             & (hsv[..., 2] >= 40)).astype(np.float32)
+    if green.mean() < 0.25:
+        return None
+    # A row is grass from where it and the three below are mostly green.
+    rows = np.convolve(green.mean(axis=1), np.ones(4) / 4, mode="valid")
+    found = np.nonzero(rows >= 0.6)[0]
+    return None if not len(found) else float(found[0]) / small.shape[0]
 
 
 def play_reliable(match):
