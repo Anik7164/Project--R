@@ -11,6 +11,8 @@ title Project R
 cd /d "%~dp0.."
 
 set "PY="
+rem The offline setup file brings its own Python in runtime\.
+if exist "runtime\python.exe" set "PY=%CD%\runtime\python.exe"
 for %%V in (".venv" "venv" "env" "..\.venv" "..\venv") do (
   if not defined PY if exist "%%~V\Scripts\python.exe" set "PY=%%~fV\Scripts\python.exe"
 )
@@ -28,18 +30,31 @@ if not defined PY goto no_python
 "%PY%" "desktop\app.py" --check
 if errorlevel 1 goto missing
 
+rem "Project R.bat" --console  runs it in this window, so every message and error shows.
+if /i "%~1"=="--console" (
+  shift
+  echo Starting Project R in this window. Close the app window to stop.
+  "%PY%" "desktop\app.py" %2 %3 %4 %5
+  echo.
+  echo Project R stopped.
+  pause
+  exit /b 0
+)
+
 rem pythonw: the same Python without a console window.
 set "PYW=%PY:python.exe=pythonw.exe%"
 set "PYW=%PYW:\py.exe=\pyw.exe%"
 if not exist "%PYW%" set "PYW=%PY%"
-echo Starting Project R...
+echo Starting Project R... the window opens in a few seconds.
+echo If it does not, run:  "desktop\Project R.bat" --console
+echo and the problem shows here. Log: .cache\desktop\app.log
 start "" "%PYW%" "desktop\app.py" %*
 exit /b 0
 
 :no_python
 echo No Python found. Make the project's venv first, in this folder:
 echo     python -m venv .venv
-echo     .venv\Scripts\pip install -r requirements.txt -r requirements-webapp.txt -r requirements-desktop.txt
+echo     .venv\Scripts\pip install -r requirements.txt
 echo.
 pause
 exit /b 1
@@ -47,7 +62,7 @@ exit /b 1
 :missing
 echo.
 echo Install what is missing into this Python, then double-click me again:
-echo     "%PY%" -m pip install -r requirements.txt -r requirements-webapp.txt -r requirements-desktop.txt
+echo     "%PY%" -m pip install -r requirements.txt
 echo.
 pause
 exit /b 1
