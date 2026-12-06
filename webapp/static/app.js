@@ -27,6 +27,7 @@ const TYPE_LABEL = {
   run_with_ball: "Run", tackle_won: "Tackle", player_down: "Tackle", interception: "Interception",
   attack: "Attack", match_intro: "Teams", filler: "Play", kickoff: "Kick-off",
   half_time: "Half-time", second_half: "Second half", full_time: "Full time",
+  undo_goal: "Goal taken back", throw_in: "Throw-in",
 };
 const SOURCE_LABEL = {
   crowd: "from the crowd", whistle: "from the whistle", "crowd+huddle": "roar and celebration",
@@ -289,38 +290,57 @@ function onVoice(id, url) {
   speakNext();
 }
 
+// How long a line may wait for its voice before it is left unsaid. A goal,
+// a card or an operator's button waits longer than a general play line.
+const WAIT_QUIET = 8;
+const WAIT_MATTERS = 25;
+
 function speakNext() {
   if (speaking || !soundWanted) { if (!soundWanted) speech.length = 0; return; }
-  while (speech.length) {
-    const next = speech[0];
-    const age = nowSeconds() - next.since;
-    // Play lines give way when the voice is behind; nothing waits for ever.
-    if ((QUIET.has(next.line.type) && speech.length > 2) || age > 20) { speech.shift(); continue; }
-    if (!next.line.audio) {
-      if (age > 8) { speech.shift(); continue; }
-      setTimeout(speakNext, 300);
-      return;
-    }
-    speech.shift();
-    const entry = byId.get(next.line.id);
-    const player = new Audio(serverUrl(next.line.audio));
-    player.volume = $("voiceVolume").value / 100;
-    speaking = player;
-    const done = () => {
-      if (speaking !== player) return;
-      speaking = null;
-      entry?.element?.classList.remove("speaking");
-      speakNext();
-    };
-    player.onended = done;
-    player.onerror = done;
-    player.onloadedmetadata = () => {
-      if (isFinite(player.duration)) showCaption(next.line.text, player.duration * 1000 + 800);
-    };
-    entry?.element?.classList.add("speaking");
-    player.play().catch(done);
-    return;
+  const now = nowSeconds();
+  // Too old to say now: left out. Play lines also give way when the voice is behind.
+  for (let i = speech.length - 1; i >= 0; i--) {
+    const quiet = QUIET.has(speech[i].line.type);
+    const age = now - speech[i].since;
+    const behind = speech.length - 1 - i;
+    if (age > (quiet ? WAIT_QUIET : WAIT_MATTERS) || (quiet && behind >= 2)) speech.splice(i, 1);
   }
+  if (!speech.length) return;
+  // The first line that matters goes first: play lines before it are left
+  // out once it is ready, so a goal is not said after "the fight for the ball".
+  const first = speech.findIndex((s) => !QUIET.has(s.line.type));
+  let index = 0;
+  if (first >= 0) {
+    if (!speech[first].line.audio) {
+      // Its voice is still being made: a ready play line before it may go meanwhile.
+      index = speech.findIndex((s, i) => i < first && s.line.audio);
+      if (index < 0) { setTimeout(speakNext, 300); return; }
+    } else {
+      index = first;
+    }
+  } else {
+    index = speech.findIndex((s) => s.line.audio);
+    if (index < 0) { setTimeout(speakNext, 300); return; }
+  }
+  const next = speech[index];
+  speech.splice(0, index + 1);     // the lines after it stay, in order
+  const entry = byId.get(next.line.id);
+  const player = new Audio(serverUrl(next.line.audio));
+  player.volume = $("voiceVolume").value / 100;
+  speaking = player;
+  const done = () => {
+    if (speaking !== player) return;
+    speaking = null;
+    entry?.element?.classList.remove("speaking");
+    speakNext();
+  };
+  player.onended = done;
+  player.onerror = done;
+  player.onloadedmetadata = () => {
+    if (isFinite(player.duration)) showCaption(next.line.text, player.duration * 1000 + 800);
+  };
+  entry?.element?.classList.add("speaking");
+  player.play().catch(done);
 }
 
 // ---------------------------------------------------------------- state
@@ -831,6 +851,39 @@ async function micChanged() {
   }
 }
 
+// Settings are remembered on this device. Voice, speaker, the boxes and the
+// players needed change at once during a match; the frames analysed per
+// second and the players model are used from the next Start.
+const SETTINGS = [["voice", "value"], ["speaker", "value"], ["processFps", "value"],
+  ["peopleModel", "value"], ["needPlayers", "value"], ["boxes", "checked"]];
+const LIVE_SETTING = { voice: "voice", speaker: "speaker", boxes: "boxes", needPlayers: "need_players" };
+
+function restoreSettings() {
+  for (const [id, field] of SETTINGS) {
+    const saved = remembered(`setting.${id}`);
+    if (saved === null || saved === undefined) continue;
+    if (field === "checked") $(id).checked = saved === "true";
+    else if ([...$(id).options].some((o) => o.value === saved)) $(id).value = saved;
+  }
+}
+
+async function settingChanged(id, field) {
+  const value = $(id)[field];
+  remember(`setting.${id}`, String(value));
+  if (!matchRunning()) return;
+  if (!LIVE_SETTING[id]) {
+    toast("Used from the next Start (this match goes on with the old one).");
+    return;
+  }
+  const body = { [LIVE_SETTING[id]]: id === "needPlayers" ? Number(value) : value };
+  try {
+    await api("/api/match/settings", body);
+    toast(id === "voice" || id === "speaker" ? "The voice changes from the next line." : "Changed.");
+  } catch (error) {
+    toast(error.message || String(error));
+  }
+}
+
 // An iPhone with the Project R app was chosen: it is asked to start its
 // camera now, so it is filming by the time Show or Start is pressed.
 async function wakePhone(device) {
@@ -982,6 +1035,8 @@ function wire() {
   // listened to at once (whistles and the crowd find free kicks and goals).
   $("mic").value = remembered("mic") || "";
   $("mic").onchange = micChanged;
+  restoreSettings();
+  for (const [id, field] of SETTINGS) $(id).onchange = () => settingChanged(id, field);
   $("copyBroadcast").onclick = () => {
     $("broadcastUrl").select();
     navigator.clipboard?.writeText($("broadcastUrl").value)

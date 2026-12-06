@@ -1262,3 +1262,233 @@ def test_a_cut_shootout_is_found_from_its_rhythm_and_its_kicks_are_not_free_kick
     assert "freekick" not in kinds
     assert kinds[0] == "shootout_start" and kinds.count("shootout_kick") >= 3
     assert match.phase() == "shootout"
+
+
+# ---------------------------------------------------------------- the voice
+
+def _speaker(tmp_path, monkeypatch, answers, workers=1):
+    """A Speaker whose online voice answers from answers(text) (bytes or
+    None), with the offline voice writing a file, and its cache in tmp_path."""
+    monkeypatch.setattr(live_engine, "VOICE_CACHE", tmp_path / "cache")
+    monkeypatch.setattr(live_engine, "EDGE_TIMEOUT", (0.1, 0.1))
+    ready, notes, asked = [], [], []
+    speaker = live_engine.Speaker("edge", "male", tmp_path / "audio",
+                                  lambda line, name, took: ready.append((line["id"], name)),
+                                  notes.append, workers=workers)
+    speaker.edge_ok = True
+
+    def edge(text, tries=3):
+        asked.append(text)
+        return answers(text)
+
+    def offline(text, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"RIFF")
+        return True
+
+    monkeypatch.setattr(speaker, "_edge", edge)
+    monkeypatch.setattr(speaker, "_offline", offline)
+    return speaker, ready, notes, asked
+
+
+def _until(test, seconds=5.0):
+    import time
+
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not test():
+        time.sleep(0.02)
+    return test()
+
+
+def test_lines_that_matter_are_said_before_play_lines(tmp_path, monkeypatch):
+    speaker, ready, _, _ = _speaker(tmp_path, monkeypatch, lambda text: b"mp3")
+    speaker.say({"id": 1, "text": "চলছে বলের লড়াই।"})
+    speaker.say({"id": 2, "text": "দুই দলই সুযোগ খুঁজছে।"})
+    speaker.say({"id": 3, "text": "গোল!"}, urgent=True)
+    speaker.start()
+    assert _until(lambda: len(ready) == 3)
+    speaker.stopping.set()
+    assert ready[0] == (3, "3.mp3")
+
+
+def test_a_line_said_once_is_ready_at_once_the_next_time(tmp_path, monkeypatch):
+    speaker, ready, _, asked = _speaker(tmp_path, monkeypatch, lambda text: b"mp3")
+    speaker.start()
+    speaker.say({"id": 1, "text": "চলছে বলের লড়াই।"})
+    assert _until(lambda: len(ready) == 1)
+    speaker.say({"id": 2, "text": "চলছে বলের লড়াই।"})
+    assert _until(lambda: len(ready) == 2)
+    speaker.stopping.set()
+    assert asked == ["চলছে বলের লড়াই।"]
+    assert (tmp_path / "audio" / "2.mp3").read_bytes() == b"mp3"
+
+
+def test_general_lines_are_made_ahead_while_the_voice_is_idle(tmp_path, monkeypatch):
+    speaker, ready, _, asked = _speaker(tmp_path, monkeypatch, lambda text: b"mp3")
+    speaker.prepare(["চলছে বলের লড়াই।", "দুই দলই সুযোগ খুঁজছে।"])
+    speaker.start()
+    assert _until(lambda: len(asked) == 2)
+    speaker.say({"id": 1, "text": "দুই দলই সুযোগ খুঁজছে।"})
+    assert _until(lambda: len(ready) == 1)
+    speaker.stopping.set()
+    assert len(asked) == 2                   # from the cache
+
+
+def test_no_other_voice_for_a_play_line_when_the_online_voice_misses_it(tmp_path, monkeypatch):
+    speaker, ready, notes, _ = _speaker(tmp_path, monkeypatch, lambda text: None)
+    speaker.start()
+    speaker.say({"id": 1, "text": "চলছে বলের লড়াই।"})
+    assert _until(lambda: speaker.misses == 1)
+    speaker.say({"id": 2, "text": "গোল!"}, urgent=True)
+    assert _until(lambda: len(ready) == 1)
+    assert ready == [(2, "2.wav")]           # the goal, in the offline voice
+    speaker.say({"id": 3, "text": "দুই দলই সুযোগ খুঁজছে।"})
+    # Three lines in a row missed: the internet is gone, one voice from now on.
+    assert _until(lambda: len(ready) == 2)
+    speaker.stopping.set()
+    assert ready[1] == (3, "3.wav") and speaker.offline_since is not None
+    assert any("does not answer" in n for n in notes)
+
+
+def test_a_play_line_that_waited_too_long_is_left_unsaid(tmp_path, monkeypatch):
+    import time
+
+    speaker, ready, _, asked = _speaker(tmp_path, monkeypatch, lambda text: b"mp3")
+    speaker.say({"id": 1, "text": "চলছে বলের লড়াই।"})
+    speaker.say({"id": 2, "text": "গোল!"}, urgent=True)
+    monkeypatch.setattr(live_engine, "PLAY_LINE_STALE", 0.0)
+    time.sleep(0.05)
+    speaker.start()
+    assert _until(lambda: len(ready) == 1)
+    time.sleep(0.3)
+    speaker.stopping.set()
+    assert ready == [(2, "2.mp3")] and asked == ["গোল!"]
+
+
+def test_voice_and_speaker_change_during_the_match(tmp_path, monkeypatch):
+    match, said = _match()
+    speaker, ready, _, _ = _speaker(tmp_path, monkeypatch, lambda text: b"mp3")
+    match.speaker = speaker
+    assert match.set_settings({"speaker": "female", "need_players": 2, "boxes": False}) == [
+        "speaker", "boxes", "need_players"]
+    assert speaker.speaker_name == "female" and match.watch.need == 2
+    assert match.set_settings({"voice": "mms"}) == ["voice"] and speaker.voice_name == "mms"
+    with pytest.raises(ValueError):
+        match.set_settings({"voice": "loud"})
+
+
+def test_undo_goal_is_said_with_the_score(monkeypatch):
+    match, said = _match()
+    match.kickoff = 0.0
+    match.clock = 30.0
+    match.team_colours = {"team_a": "orange", "team_b": "white"}
+    match.operator("goal", "team_a")
+    match.operator("undo_goal", "team_a")
+    lines = _lines(said)
+    assert lines[-1]["type"] == "undo_goal" and "বাতিল" in lines[-1]["text"]
+    assert "০-০" in lines[-1]["text"]
+    match.operator("undo_goal", "team_a")      # no goal left to take back: nothing said
+    assert len(_lines(said)) == len(lines)
+
+
+def test_team_kit_names_stay_steady_between_refits():
+    match, _ = _match()
+    match.team_colours = {"team_a": "white", "team_b": "orange"}
+    # Orange comes out red: a near colour, the name stays.
+    assert match._steady_names({"team_a": "white", "team_b": "red"}) == {
+        "team_a": "white", "team_b": "orange"}
+    # Another colour altogether: only after three fits in a row.
+    for _ in range(2):
+        names = match._steady_names({"team_a": "white", "team_b": "green"})
+        assert names["team_b"] == "orange"
+    assert match._steady_names({"team_a": "white", "team_b": "green"})["team_b"] == "green"
+
+
+# ---------------------------------------------------------------- restarts and the ball's team
+
+def _teams(match, colours=("white", "orange")):
+    match.intro_said = True                  # "today's teams..." is another test's
+    match.team_colours = {"team_a": colours[0], "team_b": colours[1]}
+    for i in range(1, 7):
+        team = "team_a" if i <= 3 else "team_b"
+        match.teams[i] = {"team": team, "role": "player", "team_colour": match.team_colours[team]}
+
+
+def _ball_at(match, first, last, x, y, top=0.28, fps=12.0):
+    for frame in range(int(first * fps), int(last * fps)):
+        match.ball[frame] = (float(x), float(y), float(x), float(y), 0)
+        match.ball_detected.add(frame)
+        match.grass_top[frame] = top
+
+
+def test_a_throw_in_is_told_from_a_free_kick_by_where_the_ball_was():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    _teams(match)
+    _running(match, 0, 20)
+    _standing(match, 20, 27)
+    _running(match, 27, 50)
+    # The ball at the top of the grass (the far touchline), at player 2's feet.
+    _ball_at(match, 24, 27.5, 220, 0.29 * 720)
+    for clock in range(28, 50, 2):
+        match.clock = float(clock)
+        match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "throw_in" and "থ্রো-ইন" in line["text"]
+
+
+def test_a_stop_after_a_player_went_down_is_a_foul():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    match.events.append({"type": "player_down", "time": 15.0, "frame": 180})
+    _running(match, 0, 20)
+    _standing(match, 20, 27)
+    _running(match, 27, 50)
+    _ball_at(match, 24, 27.5, 220, 0.6 * 720)       # in the middle of the pitch
+    for clock in range(28, 50, 2):
+        match.clock = float(clock)
+        match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "freekick" and "ফাউল" in line["text"]
+
+
+def test_filler_names_the_team_nearest_the_ball():
+    match, said = _match()
+    match.kickoff = 0.0
+    _teams(match)
+    _running(match, 0, 40)
+    for frame in range(int(32 * 12), int(40 * 12)):
+        box = dict(match.tracks[frame])[5]              # team B's player 5 has the ball
+        match.ball[frame] = ((box[0] + box[2]) / 2, box[3] - 5, 0, 0, 0)
+        match.ball_detected.add(frame)
+    match.clock = 40.0
+    match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "filler" and line.get("team") == "team_b"
+    assert "কমলা" in line["text"]
+
+
+def test_a_new_player_gets_a_team_from_the_kit_before_the_next_refit():
+    match, _ = _match()
+
+    class Classifier:
+        def predict(self, descriptor):
+            return ("team_b", 1.0)
+
+    match.classifier = Classifier()
+    match.team_colours = {"team_a": "white", "team_b": "orange"}
+    with match.lock:
+        match._quick_vote(42, np.ones(4))
+        match._quick_vote(42, np.ones(4))
+    match.tracks[10] = [(42, (0, 0, 10, 30))]
+    snapshot, _ = match._snapshot(1.0)
+    assert snapshot.team(42) == "team_b"
+
+
+def test_the_top_of_the_grass_is_found():
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[:100] = (120, 110, 100)                       # stands
+    frame[100:] = (40, 160, 50)                         # grass (BGR)
+    top = live_engine.grass_top(frame)
+    assert abs(top - 100 / 360) < 0.05
+    assert live_engine.grass_top(np.zeros((360, 640, 3), dtype=np.uint8)) is None
