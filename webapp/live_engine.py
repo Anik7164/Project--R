@@ -17,9 +17,10 @@ on the last WINDOW seconds of play:
                 ball (ball_tracking.py), kit colour samples (identify_teams.py)
   sound         referee whistle and crowd roar (audio_cues.py), from the
                 source's own sound or a microphone, through ffmpeg
-  every TICK    teams refitted; set pieces, passes, tackles, possession,
-                crowd moments, goals from roar + huddle, penalties
-                (match_events.py and friends) on the last WINDOW seconds;
+  every TICK    teams refitted; set pieces, passes, tackles, players down,
+                possession, crowd moments, goals from roar + huddle,
+                penalties and shootouts, free kicks from the players'
+                waiting (match_events.py and friends) on the last WINDOW seconds;
                 what is new and settled becomes a line (player_identity.py),
                 silences get a filler line (fill_commentary.py)
   speech        each line is spoken (speak_commentary.py voices) and sent on
@@ -89,7 +90,10 @@ CAMERA_OF_KIND = {kind: number for number, kind in PICTURE_KIND.items()}
 DISPLAY_FPS = 20.0
 BOXES_KEEP_SECONDS = 0.6
 FIRST_PICTURE_SECONDS = 20.0   # a camera that opens but shows nothing by then has failed
-LOST_SECONDS = {"camera": 10.0, "url": 20.0, "phone": 45.0}   # ... and one that goes quiet
+LOST_SECONDS = {"camera": 10.0, "url": 20.0, "phone": 120.0}  # ... and one that goes quiet
+# (a phone: long enough for its app to come back after the screen locked or the Wi-Fi dropped)
+QUIET_SECONDS = 3.0          # camera 2 or 3 without pictures this long: said, and off air
+BAD_PICTURES_IN_A_ROW = 25   # a live camera 1 stops the match only when this many fail in a row
 
 # Why nothing is said (PictureWatch), as shown on the page.
 HOLD = {
@@ -97,8 +101,10 @@ HOLD = {
     "blank": "The picture is black or blank (lens covered, or the wrong camera?): "
              "commentary is on hold.",
     "frozen": "The picture is not moving: commentary is on hold.",
-    "empty": "No match in view (no ball and no players together in the picture): "
-             "commentary is on hold.",
+    "empty": "No match in view (no players spread over the picture, only people close "
+             "to the camera or nobody): commentary is on hold.",
+    "kickoff": "The cameras are on. Press Kick-off (Match clock) when the match starts: "
+               "the clock and the commentary start with it.",
 }
 
 # Seconds after an event before it can be said: what its rule still needs
@@ -112,16 +118,21 @@ SETTLE = {
 DEFAULT_SETTLE = 3.0
 # ... and how stale it may be when found (a foul is only known at the
 # free kick; a goal after the huddle).
-MAX_LATE = {"goal": 60.0, "foul": 40.0, "shootout_start": 240.0, "shootout_kick": 25.0}
+MAX_LATE = {"goal": 60.0, "foul": 40.0, "shootout_start": 240.0, "shootout_kick": 25.0,
+            "freekick": 25.0}   # (from a wait: known once play has gone on for a while)
 DEFAULT_MAX_LATE = 12.0
 # The same event found again by a later look.
 SAME_EVENT = {"goal": 60.0, "possession_spell": 15.0, "shootout_start": 600.0,
-              "big_chance": 12.0, "whistle_stop": 12.0}
+              "big_chance": 12.0, "whistle_stop": 12.0, "player_down": 10.0,
+              "freekick": 15.0}
 DEFAULT_SAME_EVENT = 6.0
 # Lines that only describe play give way to anything else.
 PLAY_TYPES = {"pass", "long_pass", "run_with_ball", "tackle_won", "interception",
               "possession_spell", "filler"}
 PLAY_GAP = 5.0           # between two play lines
+SET_PIECE_SHOOTOUT_SECONDS = 60.0   # no free kick from a wait this close before a shootout
+SET_PIECE_AFTER_GOAL_SECONDS = 90.0  # ... nor while the players wait for the kick-off after a goal
+NEUTRAL_SILENCE = 12.0   # a general filler line ("both teams look for a chance") at most this often
 SPEECH_BACKLOG = 2       # play lines are not spoken when this many wait
 
 
@@ -164,6 +175,9 @@ class FrameSource(threading.Thread):
         self.last_wall = None        # time.monotonic() of the newest picture
         self.read_times = deque(maxlen=90)   # when the last pictures came from a live source
         self.mode = ""               # what the camera really gives, e.g. "1280x720 MJPG"
+        # time.monotonic() of second 0: given, a camera that takes over from
+        # another goes on with the same clock.
+        self.zero = spec.get("zero")
 
     @property
     def rate(self):
@@ -245,7 +259,11 @@ class FrameSource(threading.Thread):
         try:
             capture = self._open()
             step = 1.0 / self.process_fps
-            start, next_at = time.monotonic(), 0.0
+            taking_over = self.zero is not None and self.live
+            if not taking_over:
+                self.zero = time.monotonic()
+            start = self.zero
+            next_at = max(0.0, time.monotonic() - start) if taking_over else 0.0
             next_show = 0.0
             if self.live:
                 limit = LOST_SECONDS[self.spec["kind"]]
@@ -336,6 +354,14 @@ class PushFeed:
             self.closed = True
             self.cond.notify_all()
 
+    def reopen(self, name=None):
+        """The same phone films again (it was closed or lost the Wi-Fi)."""
+        with self.cond:
+            self.closed = False
+            if name:
+                self.name = name
+            self.cond.notify_all()
+
     def fresh(self, within=3.0):
         return not self.closed and self.jpeg is not None and \
             time.monotonic() - self.last_wall <= within
@@ -379,12 +405,15 @@ class PictureWatch:
       blank   black or one flat colour for BLANK seconds (lens cap, a
               virtual camera that is switched off)
       frozen  the very same picture for FROZEN seconds (a placeholder image)
-      empty   in the last EMPTY seconds neither the ball nor `need`
-              people together were seen in at least SEEN frames (a desk,
-              a wall, an empty pitch). Local footage often has one or two
-              tracked players in a frame, so this asks for little: on
-              the project's match videos it never fired, on a camera
-              pointed at nothing it always does.
+      empty   in the last EMPTY seconds too few frames showed a match:
+              `need` or more *small* people (players seen from the side
+              of a pitch, under SMALL of the picture's height) in at
+              least PLAYERS_SHARE of the frames. People close to the
+              camera (someone at a desk, in front of a webcam) do not
+              count, and the ball alone does not either: in a room the
+              ball model now and then sees a "ball" in a lamp or a face.
+              The ball helps only when players are seen too.
+              match5 (local match): 3+ small people in 89% of frames.
     Times are seconds of the match feed, except for "none"."""
 
     NO_PICTURE = 3.0
@@ -392,10 +421,23 @@ class PictureWatch:
     FROZEN = 5.0
     EMPTY = 20.0
     SEEN = 3
+    SMALL = 0.45            # a player's height, as a share of the picture's, at most
+    PLAYERS_SHARE = 0.3     # frames with players a match shows, at least
+    BALL_SHARE = 0.3        # ... or frames with the ball, when players show in BALL_PLAYERS
+    BALL_PLAYERS = 0.1
+    # The camera shows the crowd (a broadcast cuts to the stands after a
+    # goal or a big chance): in most frames of the last CROWD_SECONDS,
+    # CROWD_PEOPLE or more people at least CROWD_HEIGHT of the picture tall.
+    CROWD_SECONDS = 2.0
+    CROWD_HEIGHT = 0.2
+    CROWD_PEOPLE = 4
+    CROWD_SHARE = 0.6
 
     def __init__(self, need, live):
         self.need, self.live = need, live
+        self.players_share = self.PLAYERS_SHARE
         self.people = deque()         # (seconds, people in that frame, ball found)
+        self.close_up = deque()       # (seconds, people at least CROWD_HEIGHT tall)
         self.last_at = None
         self.last_wall = None
         self.blank_since = None
@@ -403,10 +445,20 @@ class PictureWatch:
         self._small = None
 
     def frame(self, at, picture, people, wall=None, ball=False):
+        """`people`: the heights of the people found, each as a share of the
+        picture's height (a plain number counts that many small people)."""
         self.last_at, self.last_wall = at, wall
-        self.people.append((at, people, bool(ball)))
+        if isinstance(people, (int, float)):
+            small, big = int(people), 0
+        else:
+            small = sum(1 for height in people if height <= self.SMALL)
+            big = sum(1 for height in people if height >= self.CROWD_HEIGHT)
+        self.people.append((at, small, bool(ball)))
         while self.people[0][0] < at - self.EMPTY:
             self.people.popleft()
+        self.close_up.append((at, big))
+        while self.close_up[0][0] < at - self.CROWD_SECONDS:
+            self.close_up.popleft()
         if picture is None:
             return
         small = cv2.resize(cv2.cvtColor(picture, cv2.COLOR_BGR2GRAY), (64, 36),
@@ -423,6 +475,27 @@ class PictureWatch:
             self.same_since = at
         self._small = small
 
+    def relax(self):
+        """The operator pressed Kick-off: a match is on, so a sparse picture
+        (few players seen, a far camera) is enough. A wall, a desk or a face
+        close to the camera still holds the commentary."""
+        if self.need > 0:
+            self.need = 1
+            self.players_share = 0.15
+
+    def crowd_in_view(self):
+        """Does the camera show the crowd close up just now?"""
+        if len(self.close_up) < 3:
+            return False
+        crowd = sum(big >= self.CROWD_PEOPLE for _, big in self.close_up)
+        return crowd >= self.CROWD_SHARE * len(self.close_up)
+
+    def restart(self):
+        """Another camera: what the last one showed no longer counts."""
+        self.people.clear()
+        self.close_up.clear()
+        self.blank_since = self.same_since = self._small = None
+
     def state(self, wall=None):
         if self.last_at is None:
             return "none"
@@ -433,10 +506,18 @@ class PictureWatch:
             return "blank"
         if self.same_since is not None and self.last_at - self.same_since >= self.FROZEN:
             return "frozen"
-        if self.need > 0 and sum(ball for _, _, ball in self.people) < self.SEEN \
-                and sum(people >= self.need for _, people, _ in self.people) < self.SEEN:
+        if self.need > 0 and not self._match_in_view():
             return "empty"
         return "ok"
+
+    def _match_in_view(self):
+        frames = len(self.people)
+        players = sum(small >= self.need for _, small, _ in self.people)
+        balls = sum(ball for _, _, ball in self.people)
+        if players >= max(self.SEEN, self.players_share * frames):
+            return True
+        return balls >= max(self.SEEN, self.BALL_SHARE * frames) \
+            and players >= max(1, self.BALL_PLAYERS * frames)
 
 
 # ----------------------------------------------------------------------
@@ -478,7 +559,9 @@ class SoundTrack(threading.Thread):
         if ffmpeg is None:
             self.error = "ffmpeg not found (pip install imageio-ffmpeg): no sound cues."
             return
-        seek = ["-ss", str(self.start_at)] if self.start_at > 0 else []
+        # A file started part way is read from there; a microphone chosen
+        # during the match only starts its clock there.
+        seek = ["-ss", str(self.start_at)] if self.start_at > 0 and not self.live else []
         command = [ffmpeg, "-loglevel", "error", "-nostdin", *seek, *self.input_args,
                    "-vn", "-ac", "1", "-ar", str(audio_cues.SAMPLE_RATE),
                    "-f", "s16le", "pipe:1"]
@@ -772,8 +855,23 @@ DEFAULTS = {
     "boxes": True,           # draw players and ball on the picture sent out
     "mic": "",               # ffmpeg sound input for a camera, e.g. audio=Microphone (USB)
     "start": 0.0,            # a file: start this many seconds in
-    "need_players": 2,       # no ball and never this many people together: nothing is said (0: off)
+    "need_players": 3,       # fewer small people than this in most frames: nothing is said (0: off)
+    "wait_kickoff": False,   # set the cameras up first: nothing is said until the operator's Kick-off
 }
+
+
+def same_camera(one, other):
+    """Are two camera choices the same device?"""
+    if (one or {}).get("kind") != (other or {}).get("kind"):
+        return False
+    kind = one["kind"]
+    if kind == "camera":
+        return int(one.get("index", 0)) == int(other.get("index", 0))
+    if kind == "url":
+        return one.get("url") == other.get("url")
+    if kind == "phone":
+        return one.get("feed") is other.get("feed")
+    return one.get("path") == other.get("path")
 
 
 class LiveMatch:
@@ -807,12 +905,14 @@ class LiveMatch:
         self.blind = []               # [start, end or None]: nothing said about these
         self.others = {}              # camera number -> FrameSource
         self.other_errors = {}        # camera number -> why it stopped
+        self.other_stops = {}         # camera number -> Event: that camera was taken out
+        self.camera_lock = threading.Lock()   # one change of cameras at a time
         # The picture shown (DISPLAY_FPS) apart from the one analysed.
         self.display_cond = threading.Condition()
         self.display_item = None
         self.display_live = False
         self.shown_at = 0.0
-        self.overlay = (None, [], None)   # (seconds, rows, ball) of the newest analysed frame
+        self.overlay = (None, [], None, None)   # (seconds, rows, ball, size) of the newest analysed frame
         self.clock = 0.0              # seconds of match seen so far
         self.started_wall = time.time()
 
@@ -844,6 +944,7 @@ class LiveMatch:
         self.recent_texts = deque(maxlen=8)
         self.intro_said = False
         self.last_filler_team = None
+        self.last_goal = None         # (seconds, team) of the last goal: the filler talks about it
         self.cue_counts = {"whistle": 0, "crowd_roar": 0}
         self.notes = []
         self.source = None
@@ -893,8 +994,7 @@ class LiveMatch:
             if self.display_live:
                 threading.Thread(target=self._display_loop, daemon=True).start()
             for number, other in enumerate(self.other_specs, start=2):
-                threading.Thread(target=self._other_loop, args=(number, other),
-                                 daemon=True).start()
+                self._start_other(number, other)
             self._start_sound()
             if not models_ready():
                 self._status(f"{name} is on. Loading the models: commentary starts in a moment "
@@ -911,10 +1011,12 @@ class LiveMatch:
 
             last_stats, done_at = time.monotonic(), deque(maxlen=40)
             speed_check_at = time.monotonic() + 8.0
+            failed_in_a_row = 0
             while not self.stopping.is_set():
-                item = self.source.get()
+                source = self.source          # the operator may switch camera 1
+                item = source.get()
                 if item is None:
-                    if self.source.ended:
+                    if source.ended and source is self.source:
                         break
                     if self.state == "starting" and self.source.live and \
                             time.monotonic() - waiting_since > FIRST_PICTURE_SECONDS:
@@ -926,7 +1028,24 @@ class LiveMatch:
                         last_stats = time.monotonic()
                         self.publish_json(self.stats())
                     continue
-                self._process(*item)
+                try:
+                    self._process(*item)
+                    failed_in_a_row = 0
+                except Exception as error:
+                    # One picture that cannot be analysed does not end a live
+                    # match; a camera whose every picture fails does.
+                    failed_in_a_row += 1
+                    if not source.live or failed_in_a_row >= BAD_PICTURES_IN_A_ROW:
+                        raise
+                    traceback.print_exc()
+                    text = f"A picture could not be analysed, the match goes on ({error})."
+                    if text not in self.notes:
+                        self.note(text)
+                    try:
+                        self._start_tracks_over()
+                    except Exception:
+                        traceback.print_exc()
+                    continue
                 if self.state == "starting":
                     self._status(f"Live: {name}", "running")
                 done_at.append(time.monotonic())
@@ -1024,6 +1143,10 @@ class LiveMatch:
         self.people_model = main
         self.people_classes = people_classes(main)
         self.people_classes_fn = people_classes
+        self.people_paths = (path, coco_path, is_football_model)
+        self.fresh_camera = False     # camera 1 changed: the people model starts over
+        self.frame_shape = None       # (height, width) of the last picture looked at
+        self.id_base = self.top_id = 0    # the tracker's IDs go on from top_id when it starts over
         reid = warm["reid"] if self.settings["reid"] else None
         self.stable = StablePlayerTracker(reid=reid)
         self.stable.camera = _CameraRecorder(self.stable.camera)
@@ -1037,13 +1160,14 @@ class LiveMatch:
         self.last_frame = -1
         self.sample_step = max(1, int(round(self.fps / TEAM_SAMPLE_PER_SECOND)))
 
-    def _start_sound(self):
+    def _start_sound(self, at=0.0):
         kind = self.spec["kind"]
         if kind in ("camera", "phone"):
             mic = (self.settings["mic"] or "").strip()
             if not mic:
-                self.note("No microphone chosen: whistles and the crowd are not heard, "
-                          "so only what the picture shows is said.")
+                self.note("No microphone chosen: whistles and the crowd are not heard, so free "
+                          "kicks, fouls and goals are rarely found. Choose one under Microphone "
+                          "(it is used at once, the match goes on).")
                 return
             if sys.platform == "win32":
                 args = ["-f", "dshow", "-i", mic if mic.startswith("audio=") else f"audio={mic}"]
@@ -1054,9 +1178,29 @@ class LiveMatch:
         else:
             args = ["-i", self.spec["url"] if kind == "url" else str(self.spec["path"])]
         self.sound = SoundTrack(args, lambda: self.clock, self.source.live,
-                                0.0 if self.source.live else float(self.settings["start"]),
+                                at if self.source.live else float(self.settings["start"]),
                                 self._sound_chunk)
         self.sound.start()
+
+    def set_mic(self, mic):
+        """The operator chose (or changed) the microphone while the match
+        runs: it is listened to from now on."""
+        if self.spec["kind"] not in ("camera", "phone"):
+            raise ValueError("A video or stream brings its own sound.")
+        mic = (mic or "").strip()
+        with self.say_lock:             # not in the middle of a look at the match
+            if mic == (self.settings["mic"] or "").strip() and self.sound is not None:
+                return
+            self.settings["mic"] = mic
+            old, self.sound = self.sound, None
+            if old is not None:
+                old.close()
+            self.cue_counts = {"whistle": 0, "crowd_roar": 0}
+            if self.source is None:
+                return                  # still starting: _run opens it
+            self._start_sound(at=self.clock)
+        if mic:
+            self.note(f"Listening to {mic} from now on.")
 
     def _sound_chunk(self, at, data):
         self.publish_bytes(b"\x02" + struct.pack("<d", at) + data)
@@ -1077,14 +1221,54 @@ class LiveMatch:
         if self.probe["ours"] < 0.4 * self.probe["theirs"]:
             self.people_model = self.coco
             self.people_classes = self.people_classes_fn(self.coco)
+            self.id_base = self.top_id    # its tracker counts from 1 again
             self.note("The football detector finds too few players on this camera: "
                       "using the general model for people (the ball still comes from the football model).")
         self.probe = self.coco = None
+
+    def _restart_people_model(self):
+        """A new camera 1: its own tracker state, and the football or the
+        general model chosen again on its first frames (the old camera's
+        choice, made on a wall or a face, does not hold for a pitch)."""
+        from ultralytics import YOLO
+
+        self.fresh_camera = False
+        path, coco_path, is_football_model = self.people_paths
+        want = self.settings["people_model"]
+        main = YOLO(str(path))
+        self.coco, self.probe = None, None
+        if want == "coco" and coco_path.exists():
+            main = YOLO(str(coco_path))
+        elif want == "auto" and is_football_model(main) and coco_path.exists():
+            self.coco = YOLO(str(coco_path))
+            self.probe = {"frames": 0, "ours": 0, "theirs": 0}
+        self.people_model = main
+        self.people_classes = self.people_classes_fn(main)
+
+    def _start_tracks_over(self):
+        """The picture is not the one before (another camera 1, or the
+        phone turned and its picture changed size): the tracker and the
+        camera-motion follower forget the old picture (comparing it with
+        the new one would fail), the identity layer starts a new shot, and
+        the ball is looked for afresh. The tracker's IDs go on from the
+        highest so far, so no old ID is given to a new player."""
+        predictor = getattr(self.people_model, "predictor", None)
+        for tracker in getattr(predictor, "trackers", None) or []:
+            tracker.reset()
+        self.id_base = self.top_id
+        self.stable.camera.reset()
+        self.selector, self.last_ball = None, None
 
     def _process(self, at, frame):
         index = max(self.last_frame + 1, int(round(at * self.fps)))
         self.last_frame = index
         height, width = frame.shape[:2]
+        if self.fresh_camera:
+            self._restart_people_model()
+            self._start_tracks_over()
+        elif self.frame_shape is not None and frame.shape[:2] != self.frame_shape:
+            self._start_tracks_over()     # the phone was turned: a tall picture became wide, or back
+        self.frame_shape = frame.shape[:2]
         if self.probe is not None:
             self._probe_people_model(frame)
 
@@ -1105,7 +1289,9 @@ class LiveMatch:
                 y1, y2 = max(0, min(y1, height - 1)), max(0, min(y2, height - 1))
                 if x2 <= x1 or y2 <= y1:
                     continue
-                detections.append((int(tracker_id), (x1, y1, x2, y2), float(confidence),
+                tracker_id = int(tracker_id) + self.id_base
+                self.top_id = max(self.top_id, tracker_id)
+                detections.append((tracker_id, (x1, y1, x2, y2), float(confidence),
                                    self.people_model.names[int(class_id)]))
 
         keep, assignments, resolved = self.stable.process(
@@ -1134,12 +1320,13 @@ class LiveMatch:
             self._commit(*self.held.popleft())
 
         ball = self._find_ball(index, frame, width, warp, cut)
-        self.watch.frame(at, frame, len(rows), self.source.last_wall if self.source else None,
-                         ball is not None)
+        # Every person found (also those the tracker does not keep): how tall.
+        self.watch.frame(at, frame, [(d[1][3] - d[1][1]) / height for d in detections],
+                         self.source.last_wall if self.source else None, ball is not None)
         self.frames_done += 1
         self.clock = at
         if self.display_live:
-            self.overlay = (at, rows, ball)   # drawn on the pictures shown next
+            self.overlay = (at, rows, ball, frame.shape[:2])   # drawn on the pictures shown next
         else:
             self._send_picture(at, frame, rows, ball)
 
@@ -1164,9 +1351,12 @@ class LiveMatch:
             if item is None or item is seen:
                 continue
             seen = item
+            if self.cut:
+                break                           # Stop: no picture after it
             at, frame = item
-            boxes_at, rows, ball = self.overlay
-            if boxes_at is None or abs(at - boxes_at) > BOXES_KEEP_SECONDS:
+            boxes_at, rows, ball, size = self.overlay
+            # (Boxes from a tall picture do not fit a wide one: the phone was turned.)
+            if boxes_at is None or abs(at - boxes_at) > BOXES_KEEP_SECONDS or size != frame.shape[:2]:
                 rows, ball = [], None
             self.shown_at = at
             try:
@@ -1176,21 +1366,58 @@ class LiveMatch:
 
     # -- cameras 2 and 3 -----------------------------------------------
 
-    def _other_loop(self, number, spec):
+    def _start_other(self, number, spec):
+        source = FrameSource(spec, OTHER_FPS, True)
+        stop = threading.Event()
+        self.others[number] = source
+        self.other_stops[number] = stop
+        self.other_errors.pop(number, None)
+        threading.Thread(target=self._other_loop, args=(number, spec, source, stop),
+                         daemon=True).start()
+
+    def _stop_other(self, number):
+        stop = self.other_stops.pop(number, None)
+        if stop is not None:
+            stop.set()
+        source = self.others.pop(number, None)
+        if source is not None:
+            source.stopping.set()
+        self.other_errors.pop(number, None)
+
+    def _other_loop(self, number, spec, source=None, stop=None):
         """Cameras 2 and 3 are passed on to the browsers beside camera 1,
         and one of them may be on air. They are not analysed: the lines
         come from camera 1."""
-        source = FrameSource(spec, OTHER_FPS, True)
-        self.others[number] = source
+        if source is None:
+            source = FrameSource(spec, OTHER_FPS, True)
+            self.others[number] = source
+        stop = stop or threading.Event()
         name = source.describe()
         source.start()
         kind = bytes([PICTURE_KIND[number]])
-        while not self.stopping.is_set():
+        quiet = False
+        while not self.stopping.is_set() and not stop.is_set():
             item = source.get()
             if item is None:
                 if source.ended:
                     break
+                # No pictures for a few seconds (a phone closed its camera):
+                # say so, and off air, instead of a frozen picture.
+                if (not quiet and source.live and source.last_wall is not None
+                        and time.monotonic() - source.last_wall > QUIET_SECONDS):
+                    quiet = True
+                    back = ""
+                    if self.on_air == number:
+                        self.on_air = 1
+                        back = " Camera 1 is on air."
+                    limit = LOST_SECONDS[spec["kind"]]
+                    self.note(f"Camera {number} ({name}) sends no pictures.{back} It comes back "
+                              f"by itself if it films again within {limit:.0f} s.")
+                    self.publish_json(self.stats())
                 continue
+            if quiet:
+                quiet = False
+                self.note(f"Camera {number} ({name}) is back.")
             frame = item[1]
             scale = min(1.0, OTHER_WIDTH / frame.shape[1])
             if scale < 1.0:
@@ -1200,7 +1427,8 @@ class LiveMatch:
                 # On camera 1's clock, so the browsers show all of them equally late.
                 now = self.shown_at if self.display_live else self.clock
                 self.publish_bytes(kind + struct.pack("<d", now) + jpeg.tobytes())
-        if not self.stopping.is_set():
+        source.stopping.set()
+        if not self.stopping.is_set() and not stop.is_set():
             self.other_errors[number] = source.error or "it stopped sending pictures"
             back = ""
             if self.on_air == number:
@@ -1227,6 +1455,60 @@ class LiveMatch:
                           f"a second{mode}, so its picture looks slow. Webcams slow down in poor "
                           "light; also try another USB port (not the same hub as another "
                           "camera) or close other programs using the camera.")
+
+    # -- the operator changes the cameras while the match runs ----------
+
+    def set_cameras(self, main, others, wait=8.0):
+        """Camera 1 (main) and cameras 2 and 3 (others), changed during the
+        match: only what changed is opened or closed, and the match clock
+        goes on. A new camera 1 must send a picture first, or camera 1
+        stays as it was."""
+        others = list(others or [])
+        if len(others) > MAX_CAMERAS - 1:
+            raise ValueError(f"At most {MAX_CAMERAS} cameras.")
+        with self.camera_lock:
+            if self.stopping.is_set():
+                raise ValueError("The match has ended.")
+            if main is not None and not same_camera(main, self.spec):
+                self._switch_camera_1(main, wait)
+            old = list(self.other_specs)
+            for number in range(2, 2 + max(len(old), len(others))):
+                before = old[number - 2] if number - 2 < len(old) else None
+                after = others[number - 2] if number - 2 < len(others) else None
+                if before is not None and after is not None and same_camera(before, after):
+                    continue
+                if before is not None:
+                    self._stop_other(number)
+                if after is not None:
+                    self._start_other(number, after)
+                if self.on_air == number:
+                    self.on_air = 1
+            self.other_specs = others
+            self.second_spec = others[0] if others else None
+        self.publish_json(self.stats())
+
+    def _switch_camera_1(self, spec, wait):
+        old = self.source
+        if old is None or not old.live or spec.get("kind") not in ("camera", "url", "phone"):
+            raise ValueError("Camera 1 can only be changed to another camera during a live match.")
+        new = FrameSource({**spec, "zero": old.zero}, self.fps, True)
+        new.start()
+        deadline = time.monotonic() + wait
+        while new.last_wall is None and not new.ended and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if new.last_wall is None:
+            new.stopping.set()
+            raise ValueError(f"{new.describe()} sent no picture: camera 1 stays "
+                             f"{old.describe()}.")
+        new.on_picture = self._show       # from now on its pictures are the ones shown
+        self.spec, self.source = spec, new
+        old.stopping.set()
+        self.watch.restart()
+        if hasattr(self, "people_paths"):
+            self.fresh_camera = True
+        self.note(f"Camera 1 is now {new.describe()}.")
+        if self.state == "running":
+            self._status(f"Live: {new.describe()}")
 
     def put_on_air(self, number):
         """The operator's choice of what viewers and the stream see."""
@@ -1390,8 +1672,14 @@ class LiveMatch:
         start = self.kickoff if self.kickoff is not None else float(self.settings["start"])
         return int(max(0.0, seconds - start) // 60) + 1
 
+    def waiting(self):
+        """Cameras set up, match not kicked off: nothing is said yet."""
+        return bool(self.settings["wait_kickoff"]) and self.kickoff is None
+
     def phase(self):
         now = self.clock
+        if self.waiting():
+            return "before"
         if self.picture != "ok":
             return "hold"
         if self.full_time is not None and now >= self.full_time:
@@ -1497,6 +1785,8 @@ class LiveMatch:
         now = self.clock
         if self._watch_picture(now) != "ok" or self.frames_done == 0 or self.cut:
             return                      # no match in the picture: nothing is said
+        if self.waiting():
+            return                      # cameras set up, not kicked off yet
         self._refit_teams(now)
         match, window_start = self._snapshot(now)
         cues = []
@@ -1512,6 +1802,14 @@ class LiveMatch:
             return rules._event(match, frame, kind, players, confidence, source, 0)
 
         events = rules.events_from_rules(match, 0, None)
+        # How fast the players move, second by second: penalties, a
+        # shootout and set pieces are told from their waiting.
+        speed = penalty_kicks.player_speed(match)
+        # A wait that reaches the newest tracks is still going on: the
+        # kick has not been taken yet.
+        known_until = len(speed) - 1 - penalty_kicks.STILL_BRIDGE_SECONDS - 1
+        if self.settings["penalties"]:
+            events += self._set_pieces(match, speed, known_until, make)
         if self.sound is not None and self.sound.samples:
             # A still ball is a free kick only if the referee blew: a wrong
             # "free kick!" is worse than saying nothing.
@@ -1521,11 +1819,6 @@ class LiveMatch:
                 <= e["time"] + audio_events.NEEDS_WHISTLE[e["type"]][1] for w in whistles)]
         penalties = []
         if self.settings["penalties"]:
-            # A wait that reaches the newest tracks is still going on: the
-            # kick has not been taken yet.
-            speed = penalty_kicks.player_speed(match)
-            known_until = len(speed) - 1 - penalty_kicks.STILL_BRIDGE_SECONDS - 1
-
             def no_kick(seconds):
                 return self.silent(seconds) or seconds > known_until
 
@@ -1534,7 +1827,8 @@ class LiveMatch:
                 # The operator said it is a shootout: every long wait ends in a kick.
                 kicks = [(at, "shootout_kick") for at, _ in kicks]
                 kicks += [(end, "shootout_kick")
-                          for _, end in penalty_kicks.still_stretches(speed)
+                          for _, end in penalty_kicks.still_stretches(
+                              speed, shortest=penalty_kicks.QUICK_WAIT_SECONDS, bridge=0)
                           if self.manual_shootout <= end <= known_until
                           and all(abs(end - at) > 5 for at, _ in kicks)]
             penalties = [make(int(s * self.fps), kind, [], 0.7, "stillness") for s, kind in kicks]
@@ -1557,7 +1851,7 @@ class LiveMatch:
                 after = rules.AFTER_GOAL_SECONDS
                 events = [e for e in events if not any(
                     0 <= e["time"] - g["time"] <= after for g in goals)] + goals
-        events = [e for e in rules.add_play_events(match, events, 0)
+        events = [e for e in rules.add_play_events(match, events, 0, getattr(self, "frame_shape", None))
                   if e["type"] != "match_intro"]
         if cues:
             # (the penalties count as said, so a kick's roar is not a second line)
@@ -1584,6 +1878,8 @@ class LiveMatch:
                 continue
             if window_start > 0 and at < window_start + WINDOW_EDGE and kind != "shootout_start":
                 continue
+            if self.settings["wait_kickoff"] and self.kickoff is not None and at < self.kickoff:
+                continue                # before the kick-off: the cameras were being set up
             same = SAME_EVENT.get(kind, DEFAULT_SAME_EVENT)
             if any(e["type"] == kind and abs(e["time"] - at) <= same for e in self.events):
                 continue
@@ -1599,8 +1895,28 @@ class LiveMatch:
         if self.settings["filler"] and not final:
             self._fill_silence(match, now)
 
+    def _set_pieces(self, match, speed, known_until, make):
+        """Free kicks from the picture alone: everybody stood still, then
+        play went on (penalty_kicks.set_pieces). Not in or near a
+        shootout, and not as the players wait for the kick-off after a
+        goal."""
+        def quiet(seconds):
+            return (self.silent(seconds) or seconds > known_until
+                    or any(start - SET_PIECE_SHOOTOUT_SECONDS <= seconds <= end
+                           for start, end in self.shootouts)
+                    or (self.last_goal is not None
+                        and 0 <= seconds - self.last_goal[0] <= SET_PIECE_AFTER_GOAL_SECONDS))
+
+        found = []
+        for seconds in penalty_kicks.set_pieces(speed, quiet):
+            event = make(int(seconds * self.fps), "freekick", [], 0.4, "stillness")
+            event["template_type"] = "freekick_restart"    # who and where are not known
+            found.append(event)
+        return found
+
     def _count_goal(self, event):
         team = event.get("team")
+        self.last_goal = (event["time"], team)
         if team in self.score:
             self.score[team] += 1
             event["score"] = f"{self.score['team_a']}-{self.score['team_b']}"
@@ -1608,31 +1924,40 @@ class LiveMatch:
 
     def _fill_silence(self, match, now):
         """fill_commentary.py, live: a short line when nothing was said
-        for a while."""
+        for a while. What it is about follows the moment: the shootout,
+        the minute after a goal, the crowd when the camera shows the
+        stands, the team on the ball; a general line only when nothing
+        is known, and those less often (NEUTRAL_SILENCE)."""
         if self.silent(now) or (self.kickoff is None and not self.lines and now < 5):
             return
         last = self.lines[-1]["said_at"] if self.lines else float(self.settings["start"])
         shootout = self.in_shootout(now)
         if not shootout and any(now > end for _, end in self.shootouts):
             return                      # after the shootout: the match is over
-        wait = filler.SHOOTOUT_EVERY if shootout else filler.MAX_SILENCE
-        if now - last < wait:
+        if now - last < (filler.SHOOTOUT_EVERY if shootout else filler.MAX_SILENCE):
             return
-        last_text = self.lines[-1]["text"] if self.lines else None
+        recent = [l["text"] for l in self.lines[-filler.RECENT_LINES:]]
+        colours = {t: BENGALI_COLOUR_NAMES.get(c) for t, c in (match.team_colours or {}).items()}
         team = None
         if shootout:
-            text = filler.pick(filler.SHOOTOUT, last_text, self.rng)
+            text = filler.pick(filler.SHOOTOUT, recent, self.rng)
+        elif self.last_goal is not None and now - self.last_goal[0] <= filler.AFTER_GOAL_SECONDS:
+            text = filler.after_goal_line(self.last_goal[1], colours, recent, self.rng)
+        elif self.watch.crowd_in_view():
+            text = filler.pick(filler.CROWD, recent, self.rng)
         else:
             touches = sorted(play_reliable(match), key=lambda t: t.start)
             team = filler.ball_team(touches, self.fps, now)[0]
-            colour = BENGALI_COLOUR_NAMES.get((match.team_colours or {}).get(team))
-            if team and colour:
+            if team and colours.get(team):
                 options = (filler.CHANGE if self.last_filler_team
                            and self.last_filler_team != team else filler.KEEPING)
                 self.last_filler_team = team
-                text = filler.pick(options, last_text, self.rng).format(team=colour)
+                text = filler.pick(options, recent, self.rng, team=colours[team])
             else:
-                text = filler.pick(filler.NEUTRAL, last_text, self.rng)
+                team = None
+                if now - last < NEUTRAL_SILENCE:
+                    return
+                text = filler.pick(filler.NEUTRAL, recent, self.rng)
         event = {"frame": int(now * self.fps), "time": round(now - 1.0, 2), "type": "filler",
                  "players": [], "confidence": 0.5, "source": "filler"}
         if team:
@@ -1704,8 +2029,17 @@ class LiveMatch:
                  "confidence": 1.0, "source": "operator"}
         text = None
         if action == "kickoff":
+            if self.kickoff is not None:
+                # Kick-off again: a new match (or the first one after trying
+                # the buttons). The clock, the halves and the score start over.
+                self.second_half = self.full_time = self.manual_shootout = None
+                self.pauses, self.shootouts = [], []
+                self.score = {"team_a": 0, "team_b": 0}
+                self.last_goal = None
+                self.note("Kick-off again: the match clock and the score start over.")
             self.kickoff, self.intro_said = now, True
             self.pauses = [p for p in self.pauses if p[1] is not None and p[1] < now]
+            self.watch.relax()
             event["type"] = "kickoff"
             names = [f"{BENGALI_COLOUR_NAMES.get(c, c)} জার্সির দল" for c in
                      (colours.get("team_a"), colours.get("team_b")) if c]
@@ -1751,6 +2085,7 @@ class LiveMatch:
             if team in self.score and self.score[team] > 0:
                 self.score[team] -= 1
             event["type"] = "undo_goal"
+            self.last_goal = None
         else:
             raise ValueError(f"unknown action {action!r}")
         self._say(event, match, now, text)
@@ -1792,8 +2127,10 @@ class LiveMatch:
             "realtime": bool(self.settings["realtime"]),
             # Why nothing is said just now ("" while a match is in the picture).
             "picture": self.picture,
-            "hold": (HOLD.get(self.picture, "") if self.state == "running"
+            "hold": (HOLD["kickoff"] if self.state == "running" and self.waiting()
+                     else HOLD.get(self.picture, "") if self.state == "running"
                      else self.message if self.state == "starting" and self.source else ""),
+            "waiting_kickoff": self.waiting(),
             "models_ready": models_ready(),
             # Stopped by hand or broken: the browsers drop what they still held back.
             "cut": self.cut or self.state == "failed",

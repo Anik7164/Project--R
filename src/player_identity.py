@@ -53,6 +53,7 @@ MAIN_ROLE = {
     "tackle_won": "tackler",
     "interception": "interceptor",
     "run_with_ball": "runner",
+    "player_down": "fouled",
 }
 # Moments about a team, not a player: their lines never name a player.
 TEAM_EVENTS = {"big_chance", "attack", "whistle_stop", "possession_spell",
@@ -63,6 +64,7 @@ SECOND_ROLE = {
     "long_pass": "receiver",
     "tackle_won": "opponent",
     "interception": "passer",
+    "player_down": "fouler",
 }
 
 

@@ -24,14 +24,14 @@ const TYPE_LABEL = {
   penalty: "Penalty", penalty_kick: "Penalty", shootout_start: "Shootout",
   shootout_kick: "Shootout kick", big_chance: "Crowd roar", whistle_stop: "Whistle",
   possession_spell: "Possession", pass: "Pass", long_pass: "Long pass",
-  run_with_ball: "Run", tackle_won: "Tackle", interception: "Interception",
+  run_with_ball: "Run", tackle_won: "Tackle", player_down: "Tackle", interception: "Interception",
   attack: "Attack", match_intro: "Teams", filler: "Play", kickoff: "Kick-off",
   half_time: "Half-time", second_half: "Second half", full_time: "Full time",
 };
 const SOURCE_LABEL = {
   crowd: "from the crowd", whistle: "from the whistle", "crowd+huddle": "roar and celebration",
   possession: "from the ball", stillness: "players standing still", rules: "from the ball",
-  operator: "operator", teams: "kit colours", filler: "",
+  operator: "operator", teams: "kit colours", filler: "", "player down": "player on the ground",
 };
 const BIG = new Set(["goal", "penalty", "penalty_kick", "shootout_start", "shootout_kick",
   "kickoff", "half_time", "second_half", "full_time"]);
@@ -92,6 +92,8 @@ let cameraCount = 1;
 let onAir = 1;
 
 function onPicture(t, blob, camera = 1) {
+  // A picture that comes after Stop would stay frozen on the page.
+  if (stats && stats.cut && !["running", "starting"].includes(stats.state)) return;
   if (camera === 1) {
     newest = t;
     retime(t);
@@ -404,6 +406,14 @@ function onStats(next) {
   // Why nothing is said just now: no picture, a black one, nobody in view.
   $("hold").hidden = !next.hold;
   $("hold").textContent = next.hold || "";
+  // Cameras set up, match not kicked off: Kick-off is the next thing to press.
+  const waiting = Boolean(next.waiting_kickoff) && running;
+  const kickoff = document.querySelector('.ov-clock [data-action="kickoff"]');
+  if (kickoff) kickoff.classList.toggle("primary", waiting);
+  if (waiting && operator && !BROADCAST && !(before && before.waiting_kickoff && before.session === next.session)) {
+    const clock = document.querySelector(".ov-clock");
+    if (clock) setOverlay(clock, true);
+  }
   // Viewers and the broadcast get one picture: the camera on air.
   setCameras(operator && !BROADCAST && running ? next.cameras : null, next.on_air);
   $("onAirText").textContent = next.cameras && next.cameras.length > 1
@@ -539,7 +549,19 @@ function connect() {
   const query = new URLSearchParams();
   if (key) query.set("key", key);
   if (BROADCAST) query.set("view", "air");
-  const socket = new WebSocket(socketUrl(`/ws${query.toString() ? `?${query}` : ""}`));
+  // The iPhone app: the PC lists this phone as a camera the operator can choose.
+  if (DEVICE?.id) {
+    query.set("app", DEVICE.id);
+    query.set("name", DEVICE.name || "iPhone");
+  }
+  let socket;
+  try {
+    socket = new WebSocket(socketUrl(`/ws${query.toString() ? `?${query}` : ""}`));
+  } catch (error) {                 // e.g. iOS refusing ws:// from the app's own pages
+    $("statusText").textContent = `Cannot connect to the PC (${error.name || error}). ` +
+      "Open the PC's address in Safari, or update the app.";
+    return;
+  }
   socket.binaryType = "arraybuffer";
   socket.onmessage = (event) => {
     if (typeof event.data !== "string") {
@@ -561,6 +583,12 @@ function connect() {
       $("feedNote").hidden = !(over && message.lines.length);
     } else if (message.type === "cameras") {
       if (operator) loadCameras();
+    } else if (message.type === "camera_request") {
+      // The operator chose this iPhone as a camera: the app starts filming.
+      toApp({ action: "camera", token: message.token });
+    } else if (message.type === "camera_release") {
+      // ... and no longer uses it: the app stops filming, its camera screen closes.
+      toApp({ action: "camera_stop" });
     } else if (message.type === "stats") onStats(message);
     else if (message.type === "line") onLine(message.line, false);
     else if (message.type === "audio") onVoice(message.id, message.url);
@@ -633,6 +661,8 @@ let sourceKind = "camera";
 
 function chooseTab(kind) {
   sourceKind = kind;
+  // A live match: the cameras are opened first, Kick-off starts the commentary.
+  $("start").textContent = kind === "file" ? "Start" : "Open cameras";
   document.querySelectorAll(".tabs button").forEach((button) => {
     button.setAttribute("aria-selected", String(button.dataset.kind === kind));
   });
@@ -672,7 +702,7 @@ function seconds(text) {
 // ---- cameras: which device is camera 1, 2 and 3
 
 const slots = [...document.querySelectorAll(".camera-slot")];   // camera 1, 2, 3
-const ADDRESS = "address";            // "a network camera: type its address"
+const ADDRESS = "address";            // "an IP camera: type its rtsp:// address"
 let cameraList = [];
 const chosen = (() => {
   try { return JSON.parse(remembered("cameras")) || {}; } catch { return {}; }
@@ -703,11 +733,12 @@ function fillCameras(list) {
       const option = document.createElement("option");
       option.value = camera.id;
       option.textContent = camera.label;
+      if (camera.wake) option.dataset.wake = "1";     // an iPhone with the app: asked to film
       return option;
     }));
     const other = document.createElement("option");
     other.value = ADDRESS;
-    other.textContent = "A network camera (type its address)";
+    other.textContent = "An IP camera (type its rtsp:// address)";
     device.append(other);
     const values = [...device.options].map((option) => option.value);
     // Keep what was chosen; otherwise the first device the other camera does not have.
@@ -748,7 +779,68 @@ function onDeviceChosen(slot) {
   mine.device.dataset.was = mine.device.value;
   mine.address.hidden = mine.device.value !== ADDRESS;
   clearPreview(slot);
+  if (!matchRunning()) wakePhone(mine.device);   // a running match asks it itself
+  camerasChanged();
+}
+
+const matchRunning = () => Boolean(stats && ["running", "starting"].includes(stats.state));
+
+// After any change of the cameras: remembered; the PC told which iPhones
+// are still wanted (one no longer chosen stops filming); and in a running
+// match the change is made at once (the split view follows).
+let changing = Promise.resolve();
+function camerasChanged() {
   saveCameras();
+  const ids = usedSlots().map((slot) => slotParts(slot).device.value);
+  if (!matchRunning() || sourceKind !== "camera") {
+    api("/api/camera/selection", { ids }).catch(() => {});
+    return;
+  }
+  const typing = usedSlots().some((slot) => {
+    const { device, address } = slotParts(slot);
+    return device.value === ADDRESS && !address.value.trim();
+  });
+  if (typing) return;                 // an IP camera without its address yet
+  const body = { source: cameraSource(slots[0]), others: usedSlots().slice(1).map(cameraSource) };
+  changing = changing.then(async () => {
+    showError();
+    try {
+      if (body.others.length !== (stats.cameras || []).length - 1 ||
+          usedSlots().some((slot) => slotParts(slot).device.selectedOptions[0]?.dataset.wake)) {
+        toast("Changing the cameras…");
+      }
+      await api("/api/match/cameras", body);
+      toast(`${body.others.length + 1} camera${body.others.length ? "s" : ""} in the match now`);
+    } catch (error) {
+      toast(error.message || String(error));
+      showError(error);
+    }
+    api("/api/camera/selection", { ids }).catch(() => {});
+  });
+}
+
+async function micChanged() {
+  const mic = $("mic").value.trim();
+  remember("mic", mic);
+  if (!matchRunning() || sourceKind !== "camera") return;
+  try {
+    await api("/api/match/mic", { mic });
+    toast(mic ? `Listening to ${mic}` : "Microphone off");
+  } catch (error) {
+    toast(error.message || String(error));
+  }
+}
+
+// An iPhone with the Project R app was chosen: it is asked to start its
+// camera now, so it is filming by the time Show or Start is pressed.
+async function wakePhone(device) {
+  const option = device.selectedOptions[0];
+  if (!option?.dataset.wake) return;
+  try {
+    await api("/api/camera/wake", { id: option.value.slice("phone:".length) });
+    const name = option.textContent.replace(/^iPhone: /, "").replace(/ \(app, starts by itself\)$/, "");
+    toast(`Asked the iPhone “${name}” to start its camera…`);
+  } catch (error) { showError(error); }
 }
 
 function swapCameras() {
@@ -761,7 +853,7 @@ function swapCameras() {
     address.hidden = device.value !== ADDRESS;
     clearPreview(slot);
   });
-  saveCameras();
+  camerasChanged();
 }
 
 function setCameraCount(count) {
@@ -832,6 +924,8 @@ async function start() {
     mic: $("mic").value,
     start: sourceKind === "file" ? seconds($("startAt").value) : 0,
     need_players: Number($("needPlayers").value),
+    // Cameras and stream: set up first, nothing is said until Kick-off.
+    wait_kickoff: sourceKind !== "file",
   };
   soundOn();
   try {
@@ -878,12 +972,16 @@ function wire() {
   slots.forEach((slot) => {
     const { device, address } = slotParts(slot);
     device.onchange = () => onDeviceChosen(slot);
-    address.onchange = saveCameras;
+    address.onchange = camerasChanged;
     slot.querySelector(".look").onclick = () => lookAtCamera(slot);
   });
-  $("cameraCount").onchange = (event) => { setCameraCount(Number(event.target.value)); saveCameras(); };
+  $("cameraCount").onchange = (event) => { setCameraCount(Number(event.target.value)); camerasChanged(); };
   $("swapCameras").onclick = swapCameras;
   $("refreshCameras").onclick = loadCameras;
+  // The microphone is remembered, and one chosen while the match runs is
+  // listened to at once (whistles and the crowd find free kicks and goals).
+  $("mic").value = remembered("mic") || "";
+  $("mic").onchange = micChanged;
   $("copyBroadcast").onclick = () => {
     $("broadcastUrl").select();
     navigator.clipboard?.writeText($("broadcastUrl").value)
@@ -999,12 +1097,26 @@ async function boot() {
       }));
     }
     if (state.share) {
-      // What a phone on the same Wi-Fi needs to join (the iPhone app asks for both).
+      // What a phone on the same Wi-Fi needs to join: the address finds the PC,
+      // the password makes it the operator.
       $("share").hidden = false;
-      $("share").textContent = `Phones and other PCs on this Wi-Fi: viewers open ${state.share.url} · ` +
-        `the iPhone app and the operator use address ${state.share.address} with key ${state.share.key}`;
+      $("share").textContent = `Phones and other PCs on this Wi-Fi open ${state.share.url} ` +
+        `(the iPhone app: address ${state.share.address}). Operating needs the password ` +
+        `${state.share.key}.`;
+      // The pairing link (projectr://…) opens the iPhone app; it only finds the PC.
+      showShareQr(state.share.link || `${state.share.url}/`);
+      $("phoneSafari").textContent = `${state.share.url}/`;
+      showPassword(state.share.key);
+    } else if (operator && !IN_APP && !BROADCAST) {
+      // Not shared on the Wi-Fi: the button says how to share instead of a code.
+      $("shareQrCode").hidden = true;
+      $("phoneText").textContent = "Phones cannot reach Project R right now. Close it and start " +
+        "\u201cProject R (phones on the Wi-Fi can join)\u201d from the Start menu " +
+        "(or desktop\\Project R.bat --share). This button then shows the QR code to scan.";
+      phoneButton();
     }
     if (!operator) $("idleText").textContent = "The commentary starts when the operator starts the match.";
+    if (!operator && !BROADCAST && state.password) operateButton();
     $("soundOn").hidden = false;
     if (BROADCAST) {
       $("idleText").textContent = "The stream picture: the camera on air shows here when the match starts.";
@@ -1017,3 +1129,86 @@ async function boot() {
 }
 
 boot();
+
+// The QR code a phone scans to join as operator: the operator address with its key.
+var shownQr = "";          // var: boot() above may already ask for it
+async function showShareQr(text) {
+  if (text === shownQr) return;
+  try {
+    await loadScript("/static/vendor/qrcode.js");
+    const code = window.qrcode(0, "M");
+    code.addData(text);
+    code.make();
+    $("shareQrCode").innerHTML = code.createSvgTag({ cellSize: 5, margin: 3, scalable: true });
+    $("shareQrCode").hidden = false;
+    shownQr = text;
+    if (!IN_APP) phoneButton();       // not on the phone itself
+  } catch { /* the address and key are still written in Settings */ }
+}
+
+function phoneButton() {
+  $("phoneButton").hidden = false;
+  $("phoneButton").onclick = () => $("phoneDialog").showModal();
+  $("phoneClose").onclick = () => $("phoneDialog").close();
+}
+
+// The operator password, in "Connect a phone". Changed on the PC itself only.
+function showPassword(password) {
+  $("passwordBox").hidden = !password;
+  $("phonePassword").textContent = password || "";
+  $("changePassword").hidden = !LOCAL;
+  $("changePassword").onclick = () => {
+    $("passwordForm").hidden = false;
+    $("newPassword").value = "";
+    $("newPassword").focus();
+  };
+  $("passwordForm").onsubmit = async (event) => {
+    event.preventDefault();
+    const wanted = $("newPassword").value.trim();
+    try {
+      await api("/api/password", { password: wanted });
+      key = wanted;
+      remember(`key ${SERVER}`, key);
+      $("passwordForm").hidden = true;
+      $("phonePassword").textContent = wanted;
+      $("share").textContent = $("share").textContent.replace(/password \S+\.$/, `password ${wanted}.`);
+      toast("Password changed. Phones that operate type the new one.");
+    } catch (error) { toast(error.message || String(error)); }
+  };
+}
+
+// A viewer: "Operate" asks for the operator password. In the iPhone app the
+// app's own screen asks (it also needs the password for its camera).
+function operateButton() {
+  $("operateButton").hidden = false;
+  $("operateButton").onclick = () => {
+    if (window.PROJECT_R_NATIVE) { toApp("change"); return; }
+    $("operateError").textContent = "";
+    $("operatePassword").value = "";
+    $("operateDialog").showModal();
+    $("operatePassword").focus();
+  };
+  $("operateCancel").onclick = () => $("operateDialog").close();
+  $("operateForm").onsubmit = async (event) => {
+    event.preventDefault();
+    const wanted = $("operatePassword").value.trim();
+    if (!wanted) { $("operateError").textContent = "Type the password."; return; }
+    $("operateGo").disabled = true;
+    try {
+      const response = await fetch(serverUrl("/api/state"), { headers: { "X-Key": wanted } });
+      const answer = await response.json().catch(() => ({}));
+      if (!response.ok || !answer.operator) {
+        $("operateError").textContent = "That password is not right. The PC shows it under Connect a phone.";
+        return;
+      }
+      remember(`key ${SERVER}`, wanted);
+      const url = new URL(location.href);
+      url.searchParams.delete("key");          // remembered: not left in the address bar
+      location.replace(url.toString());
+    } catch (error) {
+      $("operateError").textContent = `No answer from the PC (${error.message || error}).`;
+    } finally {
+      $("operateGo").disabled = false;
+    }
+  };
+}

@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -254,6 +255,113 @@ def test_shootout_kick_is_said_after_the_wait_ends_not_during_it():
     assert match.phase() == "shootout"
 
 
+def test_cameras_are_set_up_first_and_kickoff_starts_the_commentary():
+    # (nobody seen on the ball: a general line, and those come less often)
+    MAX_SILENCE = live_engine.NEUTRAL_SILENCE
+
+    match, said = _match(wait_kickoff=True)
+    match.state = "running"
+    _running(match, 0, 10)
+    _standing(match, 10, 40)                # something happens while the cameras are set up
+    _running(match, 40, 52)
+    for clock in (40.0, 50.0, 52.0):
+        match.clock = clock
+        match._tick()
+    assert not _lines(said)
+    stats = match.stats()
+    assert stats["waiting_kickoff"] and stats["hold"] == live_engine.HOLD["kickoff"]
+    assert match.phase() == "before"
+    match.operator("kickoff")               # at 0:52
+    match.clock = 56.0
+    match._tick()
+    assert [l["type"] for l in _lines(said)] == ["kickoff"]   # nothing from before it
+    assert not match.stats()["waiting_kickoff"] and match.minute(56.0) == 1
+    match.clock = 52.0 + MAX_SILENCE + 1
+    match._tick()
+    assert _lines(said)[-1]["type"] == "filler"
+
+
+def test_kickoff_again_starts_the_match_over():
+    match, said = _match()
+    match.state = "running"
+    match.clock = 10.0
+    match.operator("kickoff")
+    match.clock = 20.0
+    match.operator("goal", "team_a")
+    match.operator("second_half")
+    match.clock = 30.0
+    match.operator("full_time")
+    assert match.score["team_a"] == 1 and match.phase() == "full_time"
+    match.clock = 100.0
+    match.operator("kickoff")               # the real match, after trying the buttons
+    match.clock = 130.0
+    assert match.score == {"team_a": 0, "team_b": 0}
+    assert match.phase() == "play" and match.minute(130.0) == 1
+    assert match.second_half is None and match.full_time is None
+
+
+def test_after_kickoff_a_sparse_picture_is_enough():
+    watch = live_engine.PictureWatch(3, live=False)
+    for i in range(100):                    # one far player in a fifth of the frames
+        watch.frame(i * 0.2, None, [0.1] if i % 5 == 0 else [])
+    assert watch.state() == "empty"
+    watch.relax()                           # the operator pressed Kick-off
+    assert watch.state() == "ok"
+    for i in range(100, 220):               # a face close to the camera: still held
+        watch.frame(i * 0.2, None, [0.8])
+    assert watch.state() == "empty"
+
+
+def test_cameras_change_while_the_match_runs():
+    import threading
+    import time
+
+    import cv2
+
+    ok, jpeg = cv2.imencode(".jpg", np.full((90, 160, 3), 120, dtype=np.uint8))
+    feeds = {name: live_engine.PushFeed(name) for name in "ABC"}
+    spec = {name: {"kind": "phone", "feed": feed, "id": name, "label": f"phone {name}"}
+            for name, feed in feeds.items()}
+    match = live_engine.LiveMatch(spec["A"], {}, lambda item: None, lambda item: None,
+                                  others=[spec["B"]])
+
+    def phones():
+        while not match.stopping.is_set():
+            for feed in feeds.values():
+                feed.push(jpeg.tobytes())
+            time.sleep(0.05)
+
+    threading.Thread(target=phones, daemon=True).start()
+    match.source = live_engine.FrameSource(spec["A"], 12.0, True)
+    match.source.start()
+    match._start_other(2, spec["B"])
+    try:
+        numbers = lambda: [c["number"] for c in match.stats()["cameras"]]   # noqa: E731
+        match.put_on_air(2)
+        match.set_cameras(spec["A"], [])                # 2 cameras -> 1: the split view goes
+        assert numbers() == [1] and match.others == {} and match.on_air == 1
+        match.set_cameras(spec["A"], [spec["B"], spec["C"]])   # -> 3
+        assert numbers() == [1, 2, 3] and set(match.others) == {2, 3}
+        two = match.others[2]
+        match.set_cameras(spec["A"], [spec["B"]])       # camera 2 unchanged: not opened again
+        assert match.others[2] is two and numbers() == [1, 2]
+        zero = match.source.zero
+        match.state = "running"
+        match.watch.frame(1.0, None, 6)
+        match.set_cameras(spec["C"], [spec["B"]])       # another camera 1, the same clock
+        assert match.spec is spec["C"] and match.source.spec["feed"] is feeds["C"]
+        assert match.source.zero == zero
+        # ... and it starts fresh: what the old camera showed does not count.
+        assert not match.watch.people and match.message == "Live: phone C"
+        dead = {"kind": "phone", "feed": live_engine.PushFeed("D"), "id": "D", "label": "phone D"}
+        with pytest.raises(ValueError):
+            match.set_cameras(dead, [spec["B"]], wait=0.5)   # sends nothing: camera 1 stays
+        assert match.spec is spec["C"]
+    finally:
+        match.stopping.set()
+        match.source.stopping.set()
+
+
 # ----------------------------------------------------------------------
 # Nothing is said unless a match is in the picture
 # ----------------------------------------------------------------------
@@ -282,10 +390,16 @@ def test_picture_watch_tells_why_there_is_no_match_to_talk_about():
     for i in range(300):                                   # a desk: one person, no ball
         watch.frame(i / 10, _noise(i), 1, wall=i / 10)
     assert watch.state(wall=30.0) == "empty"
-    for i in range(300, 303):                              # the ball comes into view
-        watch.frame(i / 10, _noise(i), 1, wall=i / 10, ball=True)
-    assert watch.state(wall=30.3) == "ok"
-    assert watch.state(wall=40.0) == "none"                # the camera went quiet
+    for i in range(300, 310):                              # a lamp the ball model takes for a ball
+        watch.frame(i / 10, _noise(i), [0.9], wall=i / 10, ball=i % 2 == 0)
+    assert watch.state(wall=31.0) == "empty"
+    for i in range(310, 400):                              # people sitting close to a webcam
+        watch.frame(i / 10, _noise(i), [0.8, 0.7, 0.6, 0.3], wall=i / 10, ball=i % 3 == 0)
+    assert watch.state(wall=40.0) == "empty"
+    for i in range(400, 480):                              # the camera turns to the pitch
+        watch.frame(i / 10, _noise(i), [0.2, 0.15, 0.1, 0.12, 0.5], wall=i / 10)
+    assert watch.state(wall=48.0) == "ok"
+    assert watch.state(wall=58.0) == "none"                # the camera went quiet
 
     watch = PictureWatch(need=2, live=False)               # a video: no wall clock
     for i in range(3):
@@ -319,12 +433,12 @@ def test_no_line_at_all_while_the_camera_shows_no_match():
                                  "duration": 2.0}] if c["time"] <= until]
 
     match.sound = Sound()
-    for i in range(3):                       # the match comes into view at 1:01
+    for i in range(40):                      # the match comes into view at 1:01 (8 s of it)
         match.watch.frame(61.0 + i / 5, _noise(1000 + i), 6)
-    match.clock = 62.0
+    match.clock = 69.0
     match._tick()
     assert match.picture == "ok" and not _lines(said)
-    match.clock = 75.0
+    match.clock = 82.0
     match._tick()                            # play goes on: the filler is back
     assert [l["type"] for l in _lines(said)] == ["filler"]
 
@@ -476,6 +590,213 @@ def test_two_cameras_are_chosen_by_hand_and_a_phone_can_be_one(tmp_path, monkeyp
         assert client.get("/camera.html").status_code == 200
 
 
+def test_viewers_need_no_password_and_a_chosen_iphone_starts_filming(tmp_path, monkeypatch):
+    import threading
+
+    import cv2
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    import server
+
+    monkeypatch.setattr(server, "VIDEO_DIR", tmp_path)
+    monkeypatch.setattr(server, "camera_names", lambda: {0: "Laptop camera"})
+    monkeypatch.setattr(server, "save_operator_key", lambda key: None)
+    monkeypatch.setattr(server, "wrong_passwords", {})
+    started = []
+
+    class FakeMatch:
+        state, id, spec, other_specs = "running", "x", None, []
+
+        def __init__(self, spec, settings, publish_json, publish_bytes, second=None, others=None):
+            self.spec, self.other_specs = spec, list(others or [])
+            started.append(spec)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            self.state = "ended"
+
+        def hello(self):
+            return {"type": "hello", "stats": {}, "lines": [], "notes": []}
+
+    def until(socket_, kind):
+        while True:
+            message = socket_.receive_json()
+            if message.get("type") == kind:
+                return message
+
+    monkeypatch.setattr(live_engine, "LiveMatch", FakeMatch)
+    ok, jpeg = cv2.imencode(".jpg", np.full((90, 160, 3), 120, dtype=np.uint8))
+    op = {"X-Key": "secret"}
+    with TestClient(server.app) as client:
+        monkeypatch.setattr(server.hub, "match", None)
+        monkeypatch.setattr(server.hub, "key", "secret")
+        monkeypatch.setattr(server.hub, "apps", {})
+        monkeypatch.setattr(server.hub, "camera_tokens", {})
+        monkeypatch.setattr(server.hub, "app_feeds", {})
+        # Watching needs nothing; the page knows a password makes it the operator.
+        state = client.get("/api/state").json()
+        assert not state["operator"] and state["password"]
+        assert client.get("/api/state", headers=op).json()["operator"]
+        # The pairing link only finds the PC: no password in it.
+        assert "k=" not in client.get("/connect/info").json()["link"]
+
+        # A watching iPhone with the app open is a camera the operator can choose...
+        with client.websocket_connect("/ws?app=abc&name=Goal%20side") as iphone:
+            cameras = client.get("/api/cameras", headers=op).json()["cameras"]
+            assert cameras[-1] == {"id": "phone:app-abc", "wake": True,
+                                   "label": "iPhone: Goal side (app, starts by itself)"}
+            # ... and choosing it asks the app to film, with a token for this phone only.
+            assert client.post("/api/camera/wake", json={"id": "app-abc"}).status_code == 403
+            assert client.post("/api/camera/wake", json={"id": "app-abc"}, headers=op).json() == \
+                {"ok": True, "sending": False}
+            token = until(iphone, "camera_request")["token"]
+            for wrong in (f"/ws/camera?app=abc&token=nope", f"/ws/camera?app=xyz&token={token}"):
+                with pytest.raises(WebSocketDisconnect) as refused:
+                    with client.websocket_connect(wrong) as camera:
+                        camera.receive_json()
+                assert refused.value.code == 4403
+            with client.websocket_connect(f"/ws/camera?app=abc&token={token}&name=Goal%20side") as camera:
+                assert camera.receive_json() == {"id": "app-abc", "name": "Goal side"}
+                camera.send_bytes(jpeg.tobytes())
+                cameras = client.get("/api/cameras", headers=op).json()["cameras"]
+                assert [c["id"] for c in cameras].count("phone:app-abc") == 1
+                assert cameras[-1] == {"id": "phone:app-abc", "label": "Phone camera: Goal side"}
+            # It stopped filming: it is still there, to be asked again.
+            assert client.get("/api/cameras", headers=op).json()["cameras"][-1]["wake"]
+
+            # Start with it as camera 1: the PC asks it and waits for its picture.
+            answer = {}
+
+            def start():
+                answer["start"] = client.post("/api/start", headers=op, json={
+                    "source": {"kind": "phone", "id": "app-abc"}})
+
+            starting = threading.Thread(target=start)
+            starting.start()
+            token = until(iphone, "camera_request")["token"]
+            with client.websocket_connect(f"/ws/camera?app=abc&token={token}&name=Goal%20side") as camera:
+                camera.receive_json()
+                camera.send_bytes(jpeg.tobytes())
+                starting.join(10)
+                assert answer["start"].status_code == 200
+                assert started[-1]["feed"].name == "Goal side"
+                # The same feed each time it films: a match using it goes on when it comes back.
+                assert started[-1]["feed"] is server.hub.app_feeds["abc"]
+                client.post("/api/stop", headers=op)
+        # The app closed: gone from the list, and it cannot be started.
+        assert all(c["id"] != "phone:app-abc"
+                   for c in client.get("/api/cameras", headers=op).json()["cameras"])
+        gone = client.post("/api/start", headers=op, json={"source": {"kind": "phone", "id": "app-abc"}})
+        assert gone.status_code == 400 and "not connected" in gone.json()["detail"]
+
+        # The password is changed on the PC itself only.
+        assert client.post("/api/password", headers=op, json={"password": "goal2026"}).status_code == 403
+        monkeypatch.setattr(server, "LOOPBACK", server.LOOPBACK | {"testclient"})
+        assert client.post("/api/password", json={"password": "abc"}).status_code == 400
+        assert client.post("/api/password", json={"password": "goal2026"}).json() == {"ok": True}
+        monkeypatch.setattr(server, "LOOPBACK", server.LOOPBACK - {"testclient"})
+        assert not client.get("/api/state", headers=op).json()["operator"]
+        assert client.get("/api/state", headers={"X-Key": "goal2026"}).json()["operator"]
+
+        # Guessing: after 10 wrong passwords even the right one waits a minute.
+        for _ in range(10):
+            assert not client.get("/api/state", headers={"X-Key": "guess"}).json()["operator"]
+        assert not client.get("/api/state", headers={"X-Key": "goal2026"}).json()["operator"]
+        server.wrong_passwords.clear()
+        assert client.get("/api/state", headers={"X-Key": "goal2026"}).json()["operator"]
+
+
+def test_an_iphone_the_pc_no_longer_uses_is_told_to_stop(monkeypatch):
+    import threading
+
+    import cv2
+    from fastapi.testclient import TestClient
+
+    import server
+
+    monkeypatch.setattr(server, "camera_names", lambda: {0: "Laptop camera"})
+
+    class FakeMatch:
+        state, id = "running", "x"
+
+        def __init__(self, spec, settings, publish_json, publish_bytes, second=None, others=None):
+            self.spec, self.other_specs = spec, list(others or [])
+            self.stopping = threading.Event()
+
+        def start(self):
+            pass
+
+        def stop(self):
+            self.stopping.set()
+            self.state = "ended"
+
+        def set_cameras(self, main, others):
+            self.spec, self.other_specs = main or self.spec, list(others)
+
+        def hello(self):
+            return {"type": "hello", "stats": {}, "lines": [], "notes": []}
+
+    def until(socket_, kind):
+        while True:
+            message = socket_.receive_json()
+            if message.get("type") == kind:
+                return message
+
+    monkeypatch.setattr(live_engine, "LiveMatch", FakeMatch)
+    ok, jpeg = cv2.imencode(".jpg", np.full((90, 160, 3), 120, dtype=np.uint8))
+    with TestClient(server.app) as client:
+        for name, value in (("match", None), ("key", None), ("apps", {}), ("camera_tokens", {}),
+                            ("app_feeds", {}), ("taken", set()), ("selected", set())):
+            monkeypatch.setattr(server.hub, name, value)
+        with client.websocket_connect("/ws?app=abc&name=Goal%20side") as iphone:
+            client.post("/api/camera/wake", json={"id": "app-abc"})
+            token = until(iphone, "camera_request")["token"]
+            with client.websocket_connect(f"/ws/camera?app=abc&token={token}&name=Goal%20side") as camera:
+                camera.receive_json()
+                camera.send_bytes(jpeg.tobytes())
+                # Still chosen: it keeps filming. Another device chosen: it is told to stop.
+                client.post("/api/camera/selection", json={"ids": ["camera:0", "phone:app-abc"]})
+                assert server.hub.taken == {"abc"}
+                client.post("/api/camera/selection", json={"ids": ["camera:0"]})
+                assert until(iphone, "camera_release") == {"type": "camera_release"}
+                assert server.hub.taken == set()
+
+                # In a match as camera 2 it is kept, even when not chosen on a page...
+                client.post("/api/camera/selection", json={"ids": ["camera:0", "phone:app-abc"]})
+                assert client.post("/api/start", json={
+                    "source": {"kind": "camera", "index": 0},
+                    "others": [{"kind": "phone", "id": "app-abc"}]}).status_code == 200
+                client.post("/api/camera/selection", json={"ids": ["camera:0"]})
+                assert server.hub.taken == {"abc"}
+                # ... until the match goes back to one camera.
+                assert client.post("/api/match/cameras", json={
+                    "source": {"kind": "camera", "index": 0}, "others": []}).json() == {"ok": True}
+                assert server.hub.match.other_specs == []
+                until(iphone, "camera_release")
+
+                # Stop lets every phone of the match go.
+                client.post("/api/match/cameras", json={
+                    "source": {"kind": "camera", "index": 0},
+                    "others": [{"kind": "phone", "id": "app-abc"}]})
+                assert server.hub.taken == {"abc"}
+                client.post("/api/stop")
+                until(iphone, "camera_release")
+                assert server.hub.taken == set()
+        # A camera of the running match whose app was away is asked again when it is back.
+        match = FakeMatch({"kind": "camera", "index": 0}, {}, None, None,
+                          others=[{"kind": "phone", "id": "app-xyz"}])
+        monkeypatch.setattr(server.hub, "match", match)
+        with client.websocket_connect("/ws?app=xyz&name=Corner") as back:
+            assert until(back, "camera_request")["token"]
+        match.stop()
+        # No match: cameras cannot be changed in one.
+        assert client.post("/api/match/cameras", json={
+            "source": {"kind": "camera", "index": 0}}).status_code == 409
+
+
 def test_three_cameras_side_by_side_and_viewers_see_the_one_on_air(tmp_path, monkeypatch):
     import asyncio
     import struct
@@ -586,6 +907,70 @@ def test_a_camera_that_stops_goes_off_air(tmp_path, monkeypatch):
         match.put_on_air(2)
 
 
+def test_a_phone_camera_that_closes_goes_off_air_and_comes_back(monkeypatch):
+    import threading
+    import time
+
+    import cv2
+
+    monkeypatch.setattr(live_engine, "QUIET_SECONDS", 0.5)
+    feed = live_engine.PushFeed("Goal side")
+    match = live_engine.LiveMatch({"kind": "camera", "index": 0}, {}, lambda item: None,
+                                  lambda item: None,
+                                  others=[{"kind": "phone", "feed": feed, "id": "app-abc",
+                                           "label": "phone camera Goal side"}])
+    notes = []
+    monkeypatch.setattr(match, "note", notes.append)
+    ok, jpeg = cv2.imencode(".jpg", np.full((90, 160, 3), 120, dtype=np.uint8))
+    pushing = threading.Event()
+    pushing.set()
+
+    def phone():
+        while not match.stopping.is_set():
+            if pushing.is_set():
+                feed.push(jpeg.tobytes())
+            time.sleep(0.05)
+
+    threading.Thread(target=phone, daemon=True).start()
+    loop = threading.Thread(target=match._other_loop, args=(2, match.other_specs[0]), daemon=True)
+    loop.start()
+    time.sleep(0.6)
+    match.put_on_air(2)
+    pushing.clear()
+    feed.close()                       # the iPhone closed its camera
+    deadline = time.monotonic() + 5
+    while not notes and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert notes and "sends no pictures" in notes[0] and match.on_air == 1
+    feed.reopen()                      # ... and films again: the same feed
+    pushing.set()
+    deadline = time.monotonic() + 5
+    while len(notes) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert "is back" in notes[-1]
+    match.put_on_air(2)
+    match.stopping.set()
+    loop.join(3)
+
+
+def test_no_picture_reaches_a_page_after_stop():
+    import asyncio
+
+    import server
+
+    async def check():
+        hub = server.Hub()
+        client = server.Outbox()
+        hub.clients[client] = False
+        hub._deliver(b"\x01" + b"\0" * 8 + b"jpeg")
+        assert client.qsize() == 1
+        hub._deliver({"type": "stats", "state": "ended", "cut": True})
+        assert not client.pictures and client.qsize() == 1     # the stats only
+        assert (await client.get())["cut"]
+
+    asyncio.run(check())
+
+
 def test_https_certificate_is_made_once_for_this_pc(tmp_path):
     pytest.importorskip("cryptography")
     import ssl
@@ -670,3 +1055,210 @@ def test_a_slow_browser_gets_the_newest_picture_not_a_backlog():
     pictures = [item for item in sent if isinstance(item, bytes) and item[0] in (1, 3)]
     assert len(pictures) == 2 and struct.unpack("<d", pictures[0][1:9])[0] == 9.0
     assert {"type": "line"} in sent and any(isinstance(i, bytes) and i[0] == 2 for i in sent)
+
+
+def test_a_phone_turned_sideways_starts_the_tracks_over_and_ids_go_on(monkeypatch):
+    # The phone's picture goes from tall to wide: the tracker and the camera
+    # follower forget the tall picture, and no old player ID comes back.
+    from collections import defaultdict, deque
+    from types import SimpleNamespace
+
+    import torch
+
+    match, _ = _match()
+    resets = []
+
+    class Tracker:
+        def reset(self):
+            resets.append("tracker")
+
+    class People:
+        names = {0: "person"}
+        predictor = SimpleNamespace(trackers=[Tracker()])
+
+        def track(self, source, **_):
+            boxes = SimpleNamespace(
+                xyxy=torch.tensor([[10.0, 10.0, 40.0, 90.0], [100.0, 10.0, 130.0, 90.0]]),
+                id=torch.tensor([1, 2]), conf=torch.tensor([0.9, 0.9]), cls=torch.tensor([0, 0]))
+            return [SimpleNamespace(boxes=boxes)]
+
+    seen = []
+
+    def process(index, frame, tracker_ids, boxes, confidences):
+        seen.append(list(tracker_ids))
+        return list(range(len(boxes))), [None] * len(boxes), {}
+
+    match.people_model, match.people_classes, match.probe = People(), [0], None
+    match.tp = SimpleNamespace(CONFIDENCE=0.3, NMS_IOU=0.5, validate_box=lambda *a: (True,))
+    match.stable = SimpleNamespace(process=process, camera=SimpleNamespace(
+        last=(None, False), reset=lambda: resets.append("camera")))
+    match.overlaps_other = lambda *a: True
+    match.fresh_camera, match.frame_shape, match.id_base, match.top_id = False, None, 0, 0
+    match.selector = match.last_ball = None
+    match.held, match.pending_rows, match.delay = deque(), defaultdict(list), 1000
+    match.sample_step, match.display_live, match.last_frame, match.device = 1, False, -1, "cpu"
+    monkeypatch.setattr(match, "_find_ball", lambda *a: None)
+    monkeypatch.setattr(match, "_send_picture", lambda *a: None)
+
+    tall, wide = np.zeros((1280, 720, 3), np.uint8), np.zeros((720, 1280, 3), np.uint8)
+    for at, picture in enumerate([tall, tall, wide, wide, tall]):
+        match._process(at / 12, picture)
+    assert resets == ["tracker", "camera"] * 2       # turned twice
+    assert seen == [[1, 2], [1, 2], [3, 4], [3, 4], [5, 6]]
+
+
+def test_a_picture_that_cannot_be_analysed_does_not_stop_a_live_match(monkeypatch):
+    import threading
+    import time
+
+    import cv2
+
+    from live_engine import PushFeed
+
+    feed = PushFeed("pitch side")
+    messages = []
+    match = LiveMatch({"kind": "phone", "feed": feed}, {"voice": "off"},
+                      messages.append, lambda data: None)
+    shapes = []
+
+    def process(at, frame):
+        shapes.append(frame.shape[:2])
+        if len(shapes) == 3 or len(shapes) >= 6:
+            raise ValueError("bad picture")
+        match.frames_done += 1
+
+    monkeypatch.setattr(match, "_load_models", lambda: None)
+    monkeypatch.setattr(match, "_process", process)
+    monkeypatch.setattr(match, "_start_tracks_over", lambda: None)
+    monkeypatch.setattr(live_engine, "BAD_PICTURES_IN_A_ROW", 4)
+    match.start()
+
+    def push_until(count):
+        deadline = time.monotonic() + 10
+        while len(shapes) < count and time.monotonic() < deadline:
+            ok, jpeg = cv2.imencode(".jpg", np.full((90, 160, 3), 120, dtype=np.uint8))
+            feed.push(jpeg.tobytes())
+            threading.Event().wait(0.1)
+
+    push_until(5)
+    assert match.state == "running" and match.frames_done == 4
+    assert any(m.get("type") == "note" and "could not be analysed" in m["text"] for m in messages)
+    push_until(9)                     # every picture fails: that does stop it
+    deadline = time.monotonic() + 5
+    while match.state == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert match.state == "failed" and "bad picture" in match.message
+    match.stop()
+
+
+def test_filler_lines_do_not_repeat_and_general_ones_come_less_often():
+    match, said = _match()
+    match.kickoff = 0.0
+    for clock in range(2, 400, 2):
+        match.clock = float(clock)
+        match._tick()
+    lines = _lines(said)
+    texts = [l["text"] for l in lines]
+    assert len(lines) >= 25
+    recent = live_engine.filler.RECENT_LINES
+    for i in range(len(texts)):
+        assert texts[i] not in texts[max(0, i - recent):i]
+    gaps = [b["said_at"] - a["said_at"] for a, b in zip(lines, lines[1:])]
+    assert min(gaps) >= live_engine.NEUTRAL_SILENCE
+
+
+def test_after_a_goal_the_filler_talks_about_the_goal():
+    from fill_commentary import AFTER_GOAL, AFTER_GOAL_TEAM, NEUTRAL
+
+    match, said = _match()
+    match.kickoff = 0.0
+    match.team_colours = {"team_a": "red", "team_b": "white"}
+    match.clock = 100.0
+    match.operator("goal", "team_a")
+    after = {t.format(team="লাল") for t in AFTER_GOAL_TEAM} | set(AFTER_GOAL)
+    for clock in range(102, 146, 2):
+        match.clock = float(clock)
+        match._tick()
+    fillers = [l["text"] for l in _lines(said) if l["type"] == "filler"]
+    assert fillers and all(text in after for text in fillers)
+    for clock in range(146, 200, 2):
+        match.clock = float(clock)
+        match._tick()
+    assert _lines(said)[-1]["text"] in NEUTRAL      # a minute later: play again
+
+
+def test_a_player_down_is_said_without_ball_or_sound():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    match.teams = {i: {"team": "team_a" if i % 2 else "team_b", "role": "player",
+                       "team_colour": "red" if i % 2 else "white"} for i in range(1, 7)}
+    _running(match, 0, 30)
+    for frame in range(int(20 * 12), int(22 * 12)):    # player 2 on the ground at 0:20
+        match.tracks[frame] = [(t, box) if t != 2 else (2, (200, 280, 260, 300))
+                               for t, box in match.tracks[frame]]
+    for clock in range(22, 32, 2):
+        match.clock = float(clock)
+        match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "player_down" and 19.5 <= line["time"] <= 20.5
+
+
+def test_a_microphone_chosen_during_the_match_is_listened_to(monkeypatch):
+    started = []
+
+    class Track:
+        def __init__(self, args, clock, live, start=0.0, on_chunk=None):
+            self.args, self.live, self.start_at = args, live, start
+            self.samples, self.error = 0, None
+            started.append(self)
+
+        def start(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+        def cues(self, until):
+            return []
+
+    monkeypatch.setattr(live_engine, "SoundTrack", Track)
+    match, said = _match()
+    match.source = SimpleNamespace(live=True, describe=lambda: "camera 0")
+    match.clock = 300.0
+    match.set_mic("Microphone (USB)")
+    [track] = started
+    assert match.sound is track and track.live and track.start_at == 300.0
+    assert any("Microphone (USB)" in a for a in track.args)
+    match.set_mic("")                               # off again
+    assert match.sound is None and getattr(track, "closed", False)
+
+
+def test_a_free_kick_is_said_from_the_players_waiting_without_ball_or_sound():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    _running(match, 0, 20)
+    _standing(match, 20, 27)                # the wall, the taker: everybody waits
+    _running(match, 27, 50)
+    for clock in range(28, 50, 2):
+        match.clock = float(clock)
+        match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "freekick" and line["source"] == "stillness"
+    assert 26.0 <= line["time"] <= 28.0 and "ফ্রি-কিক" in line["text"]
+
+
+def test_a_cut_shootout_is_found_from_its_rhythm_and_its_kicks_are_not_free_kicks():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    _running(match, 0, 100)
+    for i in range(6):                      # 6 s waits, a 1 s kick, wait again
+        _standing(match, 100 + 7 * i, 106 + 7 * i)
+        _running(match, 106 + 7 * i, 107 + 7 * i)
+    _running(match, 142, 170)
+    for clock in range(102, 170, 2):
+        match.clock = float(clock)
+        match._tick()
+    kinds = [l["type"] for l in _lines(said)]
+    assert "freekick" not in kinds
+    assert kinds[0] == "shootout_start" and kinds.count("shootout_kick") >= 3
+    assert match.phase() == "shootout"
