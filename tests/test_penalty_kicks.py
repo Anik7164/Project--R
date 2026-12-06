@@ -96,3 +96,26 @@ def test_a_shootout_kick_line_is_right_near_a_real_penalty():
                          {"time": 301.0, "type": "shootout_kick"}], truth, {})
     assert [verdict for _, verdict, _ in lines] == ["right", "right", "wrong"]
     assert used == {0}
+
+
+def test_short_waits_each_followed_by_another_are_a_shootout():
+    # A cut shootout: 6 s waits, a 1 s kick, and the players stand again.
+    waits = [(100 + 7 * i, 106 + 7 * i) for i in range(5)]
+    kicks, shootouts = find(_match(waits))
+    assert [kind for _, kind in kicks] == ["shootout_kick"] * 4      # the last: play goes on
+    assert all(abs(seconds - end) <= 1 for (seconds, _), (_, end) in zip(kicks, waits))
+    (start, end), = shootouts
+    assert abs(start - 100) <= 1
+
+
+def test_a_wait_then_play_going_on_is_a_set_piece_not_a_shootout():
+    from penalty_kicks import set_pieces
+
+    match = _match([(100, 106), (200, 207)])
+    speed = player_speed(match)
+    assert find(match) == ([], [])
+    assert [round(s) for s in set_pieces(speed)] == [106, 207]
+    assert set_pieces(speed, quiet=lambda seconds: seconds < 150) == [207.0]
+    # In a shootout's rhythm the waits are kicks, not free kicks.
+    waits = [(100 + 7 * i, 106 + 7 * i) for i in range(5)]
+    assert set_pieces(player_speed(_match(waits))) == []

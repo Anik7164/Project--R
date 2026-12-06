@@ -14,6 +14,8 @@ whose feet are nearest the ball, frame by frame.
   interception    the ball changes team after a short flight
   run_with_ball   one player keeps the ball for RUN_SECONDS and carries it
                   RUN_HEIGHTS or more
+  player_down     a player lying on the ground after a tackle or foul
+                  (players_down: from the boxes alone, no ball needed)
 
 Distances are in player heights (box height, about 1.8 m), so they work
 at any zoom. The ball position is the camera-motion-corrected one (sx,
@@ -185,6 +187,8 @@ DOWN_SECONDS = 0.5         # ... for at least this long
 DOWN_GAP_SECONDS = 0.5     # missed frames inside one fall
 DOWN_MERGE_SECONDS = 5.0   # falls this close are one moment
 DOWN_MIN_HEIGHT = 0.02     # of the picture's height (a speck far away is not a player)
+DOWN_MAX_HEIGHT = 0.14     # ... and not someone sitting close to the camera (a crowd shot: 0.15+);
+                           # match4's falls were 0.04 to 0.12 of the picture tall
 DOWN_EDGE = 0.01           # a box touching the picture's edge is someone cut off, not lying
 DOWN_NEAR_HEIGHTS = 2.5    # an opponent this close (in lying-box widths) made the tackle
 
@@ -204,7 +208,8 @@ def players_down(match, frame_size=None):
                 continue
             if match.role(track_id) in ("goalkeeper", "referee"):
                 continue
-            if height and (h < DOWN_MIN_HEIGHT * height or y2 >= (1 - DOWN_EDGE) * height
+            if height and (h < DOWN_MIN_HEIGHT * height or h > DOWN_MAX_HEIGHT * height
+                           or y2 >= (1 - DOWN_EDGE) * height
                            or x1 <= DOWN_EDGE * width or x2 >= (1 - DOWN_EDGE) * width):
                 continue
             lying.setdefault(track_id, []).append(frame)

@@ -40,6 +40,27 @@ ROAR_NEAR_KICK_SECONDS = 4.0    # a penalty in play: the roar starts this close 
 ROAR_OWN_KICK_SECONDS = 30.0    # in a shootout: a roar this far from every kick is a kick
 AFTER_QUIET_SECONDS = 5.0       # players also stand still before a kick-off
 
+# A shootout in a highlights video, or filmed by a camera that is stopped
+# or cut between kicks, has much shorter waits than STILL_SECONDS. Its
+# rhythm still gives it away: the players wait, the kick, and within
+# AGAIN_SECONDS they stand still again for the next one. After a free kick
+# in open play they run on. Fitted on one shootout (Phulbari v Dinajpur
+# recording, 2026-12-06: 9 such kicks in 2 minutes, the third one 11:00,
+# none in the 10 minutes of play before it; none in match4).
+QUICK_WAIT_SECONDS = 4.0
+AGAIN_SECONDS = 6.0
+QUICK_GAP_SECONDS = 45.0
+
+# A set piece from the picture alone (no ball, no whistle): everybody
+# stands still for SET_PIECE_WAIT_SECONDS or more (a short break bridged),
+# then play goes on and nobody stands still again for AGAIN_SECONDS. On
+# the same recording: the 3 waits of 4 s or more in open play were set
+# pieces (free kicks near the box at 9:37 and 9:53, one at 8:52).
+SET_PIECE_WAIT_SECONDS = 4.0
+SET_PIECE_BRIDGE_SECONDS = 1.0
+RHYTHM_WINDOW_SECONDS = 40.0    # still this much of the last 40 s: a shootout, not a free kick
+RHYTHM_STILL_SHARE = 0.45
+
 
 def player_speed(match):
     """Median speed of the tracked players for every second of the video,
@@ -75,6 +96,47 @@ def still_stretches(speed, limit=STILL_SPEED, shortest=STILL_SECONDS,
     return [(float(a), float(b)) for a, b in stretches if b - a >= shortest]
 
 
+def _still(speed):
+    return np.nan_to_num(speed, nan=np.inf) < STILL_SPEED
+
+
+def rhythm_kicks(speed, quiet=None):
+    """[(start, end)] of short waits that end in a kick after which the
+    players stand still again within AGAIN_SECONDS (see QUICK_WAIT_SECONDS).
+    Only waits whose AGAIN_SECONDS after are known and not quiet."""
+    quiet = quiet or (lambda seconds: False)
+    still = _still(speed)
+    found = []
+    for start, end in still_stretches(speed, shortest=QUICK_WAIT_SECONDS, bridge=0):
+        after = still[int(end):int(end + AGAIN_SECONDS)]
+        if len(after) < AGAIN_SECONDS or quiet(end) or quiet(end + AGAIN_SECONDS):
+            continue
+        if after.any():
+            found.append((start, end))
+    return found
+
+
+def set_pieces(speed, quiet=None):
+    """[seconds] where play restarts after everybody stood still (see
+    SET_PIECE_WAIT_SECONDS), outside a shootout's rhythm. quiet(seconds)
+    -> True where nothing is looked for, or not known yet."""
+    quiet = quiet or (lambda seconds: False)
+    still = _still(speed)
+    found = []
+    for start, end in still_stretches(speed, shortest=SET_PIECE_WAIT_SECONDS,
+                                      bridge=SET_PIECE_BRIDGE_SECONDS):
+        after = still[int(end):int(end + AGAIN_SECONDS)]
+        if len(after) < AGAIN_SECONDS or after.any():
+            continue                    # not known yet, or they stand still again: a shootout
+        if quiet(start) or quiet(end) or quiet(end + AGAIN_SECONDS):
+            continue
+        window = still[max(0, int(end - RHYTHM_WINDOW_SECONDS)):int(end)]
+        if window.sum() >= RHYTHM_STILL_SHARE * RHYTHM_WINDOW_SECONDS:
+            continue
+        found.append(end)
+    return found
+
+
 def _strong_roars(cues):
     return [c["time"] for c in cues
             if c["type"] == "crowd_roar" and c["strength"] >= ROAR_DB]
@@ -98,6 +160,22 @@ def find(match, cues=(), quiet=None):
             runs.append([stretch])
 
     kicks, shootouts = [], []
+    if not any(len(run) >= SHOOTOUT_KICKS for run in runs):
+        # No shootout of long waits: one of short waits and quick kicks?
+        quick = [[]]
+        for stretch in rhythm_kicks(player_speed(match), quiet):
+            if quick[-1] and stretch[1] - quick[-1][-1][1] > QUICK_GAP_SECONDS:
+                quick.append([])
+            quick[-1].append(stretch)
+        quick = [run for run in quick if len(run) >= SHOOTOUT_KICKS]
+        if quick:
+            # The long waits inside it are its kicks too.
+            runs = [run for run in runs if not any(
+                q[0][0] - SHOOTOUT_GAP_SECONDS <= run[-1][1] <= q[-1][1] + SHOOTOUT_GAP_SECONDS
+                for q in quick)]
+            for q in quick:
+                kicks += [(end, "shootout_kick") for _, end in q]
+                shootouts.append((q[0][0], q[-1][1] + SHOOTOUT_AFTER_SECONDS))
     for run in runs:
         if len(run) < SHOOTOUT_KICKS:
             kicks += [(end, "penalty_kick") for _, end in run
@@ -110,4 +188,4 @@ def find(match, cues=(), quiet=None):
                 times.append(t)
         kicks += [(t, "shootout_kick") for t in times]
         shootouts.append((run[0][0], max(times) + SHOOTOUT_AFTER_SECONDS))
-    return sorted(kicks), shootouts
+    return sorted(kicks), sorted(shootouts)

@@ -1231,3 +1231,34 @@ def test_a_microphone_chosen_during_the_match_is_listened_to(monkeypatch):
     assert any("Microphone (USB)" in a for a in track.args)
     match.set_mic("")                               # off again
     assert match.sound is None and getattr(track, "closed", False)
+
+
+def test_a_free_kick_is_said_from_the_players_waiting_without_ball_or_sound():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    _running(match, 0, 20)
+    _standing(match, 20, 27)                # the wall, the taker: everybody waits
+    _running(match, 27, 50)
+    for clock in range(28, 50, 2):
+        match.clock = float(clock)
+        match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "freekick" and line["source"] == "stillness"
+    assert 26.0 <= line["time"] <= 28.0 and "ফ্রি-কিক" in line["text"]
+
+
+def test_a_cut_shootout_is_found_from_its_rhythm_and_its_kicks_are_not_free_kicks():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    _running(match, 0, 100)
+    for i in range(6):                      # 6 s waits, a 1 s kick, wait again
+        _standing(match, 100 + 7 * i, 106 + 7 * i)
+        _running(match, 106 + 7 * i, 107 + 7 * i)
+    _running(match, 142, 170)
+    for clock in range(102, 170, 2):
+        match.clock = float(clock)
+        match._tick()
+    kinds = [l["type"] for l in _lines(said)]
+    assert "freekick" not in kinds
+    assert kinds[0] == "shootout_start" and kinds.count("shootout_kick") >= 3
+    assert match.phase() == "shootout"

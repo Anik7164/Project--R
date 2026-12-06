@@ -17,9 +17,10 @@ on the last WINDOW seconds of play:
                 ball (ball_tracking.py), kit colour samples (identify_teams.py)
   sound         referee whistle and crowd roar (audio_cues.py), from the
                 source's own sound or a microphone, through ffmpeg
-  every TICK    teams refitted; set pieces, passes, tackles, possession,
-                crowd moments, goals from roar + huddle, penalties
-                (match_events.py and friends) on the last WINDOW seconds;
+  every TICK    teams refitted; set pieces, passes, tackles, players down,
+                possession, crowd moments, goals from roar + huddle,
+                penalties and shootouts, free kicks from the players'
+                waiting (match_events.py and friends) on the last WINDOW seconds;
                 what is new and settled becomes a line (player_identity.py),
                 silences get a filler line (fill_commentary.py)
   speech        each line is spoken (speak_commentary.py voices) and sent on
@@ -117,16 +118,20 @@ SETTLE = {
 DEFAULT_SETTLE = 3.0
 # ... and how stale it may be when found (a foul is only known at the
 # free kick; a goal after the huddle).
-MAX_LATE = {"goal": 60.0, "foul": 40.0, "shootout_start": 240.0, "shootout_kick": 25.0}
+MAX_LATE = {"goal": 60.0, "foul": 40.0, "shootout_start": 240.0, "shootout_kick": 25.0,
+            "freekick": 25.0}   # (from a wait: known once play has gone on for a while)
 DEFAULT_MAX_LATE = 12.0
 # The same event found again by a later look.
 SAME_EVENT = {"goal": 60.0, "possession_spell": 15.0, "shootout_start": 600.0,
-              "big_chance": 12.0, "whistle_stop": 12.0, "player_down": 10.0}
+              "big_chance": 12.0, "whistle_stop": 12.0, "player_down": 10.0,
+              "freekick": 15.0}
 DEFAULT_SAME_EVENT = 6.0
 # Lines that only describe play give way to anything else.
 PLAY_TYPES = {"pass", "long_pass", "run_with_ball", "tackle_won", "interception",
               "possession_spell", "filler"}
 PLAY_GAP = 5.0           # between two play lines
+SET_PIECE_SHOOTOUT_SECONDS = 60.0   # no free kick from a wait this close before a shootout
+SET_PIECE_AFTER_GOAL_SECONDS = 90.0  # ... nor while the players wait for the kick-off after a goal
 NEUTRAL_SILENCE = 12.0   # a general filler line ("both teams look for a chance") at most this often
 SPEECH_BACKLOG = 2       # play lines are not spoken when this many wait
 
@@ -1797,6 +1802,14 @@ class LiveMatch:
             return rules._event(match, frame, kind, players, confidence, source, 0)
 
         events = rules.events_from_rules(match, 0, None)
+        # How fast the players move, second by second: penalties, a
+        # shootout and set pieces are told from their waiting.
+        speed = penalty_kicks.player_speed(match)
+        # A wait that reaches the newest tracks is still going on: the
+        # kick has not been taken yet.
+        known_until = len(speed) - 1 - penalty_kicks.STILL_BRIDGE_SECONDS - 1
+        if self.settings["penalties"]:
+            events += self._set_pieces(match, speed, known_until, make)
         if self.sound is not None and self.sound.samples:
             # A still ball is a free kick only if the referee blew: a wrong
             # "free kick!" is worse than saying nothing.
@@ -1806,11 +1819,6 @@ class LiveMatch:
                 <= e["time"] + audio_events.NEEDS_WHISTLE[e["type"]][1] for w in whistles)]
         penalties = []
         if self.settings["penalties"]:
-            # A wait that reaches the newest tracks is still going on: the
-            # kick has not been taken yet.
-            speed = penalty_kicks.player_speed(match)
-            known_until = len(speed) - 1 - penalty_kicks.STILL_BRIDGE_SECONDS - 1
-
             def no_kick(seconds):
                 return self.silent(seconds) or seconds > known_until
 
@@ -1819,7 +1827,8 @@ class LiveMatch:
                 # The operator said it is a shootout: every long wait ends in a kick.
                 kicks = [(at, "shootout_kick") for at, _ in kicks]
                 kicks += [(end, "shootout_kick")
-                          for _, end in penalty_kicks.still_stretches(speed)
+                          for _, end in penalty_kicks.still_stretches(
+                              speed, shortest=penalty_kicks.QUICK_WAIT_SECONDS, bridge=0)
                           if self.manual_shootout <= end <= known_until
                           and all(abs(end - at) > 5 for at, _ in kicks)]
             penalties = [make(int(s * self.fps), kind, [], 0.7, "stillness") for s, kind in kicks]
@@ -1885,6 +1894,25 @@ class LiveMatch:
 
         if self.settings["filler"] and not final:
             self._fill_silence(match, now)
+
+    def _set_pieces(self, match, speed, known_until, make):
+        """Free kicks from the picture alone: everybody stood still, then
+        play went on (penalty_kicks.set_pieces). Not in or near a
+        shootout, and not as the players wait for the kick-off after a
+        goal."""
+        def quiet(seconds):
+            return (self.silent(seconds) or seconds > known_until
+                    or any(start - SET_PIECE_SHOOTOUT_SECONDS <= seconds <= end
+                           for start, end in self.shootouts)
+                    or (self.last_goal is not None
+                        and 0 <= seconds - self.last_goal[0] <= SET_PIECE_AFTER_GOAL_SECONDS))
+
+        found = []
+        for seconds in penalty_kicks.set_pieces(speed, quiet):
+            event = make(int(seconds * self.fps), "freekick", [], 0.4, "stillness")
+            event["template_type"] = "freekick_restart"    # who and where are not known
+            found.append(event)
+        return found
 
     def _count_goal(self, event):
         team = event.get("team")

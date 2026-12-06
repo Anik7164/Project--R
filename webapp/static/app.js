@@ -24,14 +24,14 @@ const TYPE_LABEL = {
   penalty: "Penalty", penalty_kick: "Penalty", shootout_start: "Shootout",
   shootout_kick: "Shootout kick", big_chance: "Crowd roar", whistle_stop: "Whistle",
   possession_spell: "Possession", pass: "Pass", long_pass: "Long pass",
-  run_with_ball: "Run", tackle_won: "Tackle", interception: "Interception",
+  run_with_ball: "Run", tackle_won: "Tackle", player_down: "Tackle", interception: "Interception",
   attack: "Attack", match_intro: "Teams", filler: "Play", kickoff: "Kick-off",
   half_time: "Half-time", second_half: "Second half", full_time: "Full time",
 };
 const SOURCE_LABEL = {
   crowd: "from the crowd", whistle: "from the whistle", "crowd+huddle": "roar and celebration",
   possession: "from the ball", stillness: "players standing still", rules: "from the ball",
-  operator: "operator", teams: "kit colours", filler: "",
+  operator: "operator", teams: "kit colours", filler: "", "player down": "player on the ground",
 };
 const BIG = new Set(["goal", "penalty", "penalty_kick", "shootout_start", "shootout_kick",
   "kickoff", "half_time", "second_half", "full_time"]);
