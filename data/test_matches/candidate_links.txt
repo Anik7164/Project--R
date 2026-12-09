@@ -1,0 +1,34 @@
+# YouTube candidates for the journal test set (Sn1pEx's Chrome search, 2026-12-10), rank order.
+# Lengths from the extension's sheet https://claude.ai/artifact/Nu5M6VkidcVnAa5A1cVi1q
+# KEEP / MAYBE / OUT = checked from the downloaded file; TODO = not downloaded yet.
+# Note: files came numbered in reverse; each file was matched to its link by length and picture ([your file cN]).
+C01 https://www.youtube.com/watch?v=40XRSAABjlg   MAYBE   2:38  [your file c10] penalty/shootout, far fixed camera, pitch small in frame
+C02 https://www.youtube.com/watch?v=xY8DA2mnNkQ   KEEP    1:59  [your file c9] Jianagar final, raised side view, no cuts
+C03 https://www.youtube.com/watch?v=Zgt-eb3ky60   KEEP    4:26  [your file c8] high side view, scoreboard 1-0 -> 1-1 (goal in clip), 720p
+C04 https://www.youtube.com/watch?v=RFOXCrg6c9Q   KEEP    3:50  [your file c7] Shahji Bazar, Sylhet; player down + free kicks
+C05 https://www.youtube.com/watch?v=tSE-Rg0NfIM   MAYBE   3:33  [your file c6] women's final Dhaka v Rajshahi; listen: crowd or music?
+C06 https://www.youtube.com/watch?v=ElehIUjvXqU   KEEP    5:12  [your file c5] Manda v Naogaon Sadar final, longest uncut 2:46
+C07 https://www.youtube.com/watch?v=08gk-yF7Re4   OUT     0:36  [your file c4] under 1 min (deleted)
+C08 https://www.youtube.com/watch?v=Q91fallFeY4   OUT     0:24  [your file c3] under 1 min (deleted)
+C09 https://www.youtube.com/watch?v=g7FkY1y5GbU   MAYBE   4:41  [your file c2] Hathazari tiebreaker (shootout only); very loud sound: listen for music
+C10 https://www.youtube.com/watch?v=0mWVj1_w-_E   OUT     3:42  [your file c1] edited highlights (replays, graphics), floodlit semi-final
+C11 https://www.youtube.com/watch?v=dWr5HsCEOes   KEEP    3:29  [your file c22] village, orange v purple, handheld touchline, almost no cuts
+C12 https://www.youtube.com/watch?v=1Fe5gTNFnEQ   OUT     0:57  [your file c21] under 1 min (KineMaster edit; has a goal BAL 1-0 LAK)
+C13 https://www.youtube.com/watch?v=TKeRrUG7_Ik   KEEP    3:29  [your file c20] Cumilla final, side view; play first ~2:20, then line-ups
+C14 https://www.youtube.com/watch?v=WlLuow9A_lY   KEEP    3:05  [your file c19] Tekona v Arikata final, no cuts; long shadows, players small
+C15 https://www.youtube.com/watch?v=sgmdgpx_Wtg   TODO    ?     not in the extension's sheet; check length
+C16 https://www.youtube.com/watch?v=7KaqvhNQQMo   OUT     5:53  [your file c18] live stream, mostly pre-match (clock 00:00), 480p, Jharkhand
+C17 https://www.youtube.com/watch?v=dhk_yxK2zV8   MAYBE   5:32  [your file c17] juniors (young players), open play then shootout, 2.2 cuts/min
+C18 https://www.youtube.com/watch?v=Bd6vTO--yLg   KEEP    3:18  [your file c16] sandy village pitch, close handheld, ends with kicks from the spot
+C19 https://www.youtube.com/watch?v=YM00pJoNG0c   KEEP    2:53  [your file c15] yellow v pink village match, few cuts
+C20 https://www.youtube.com/watch?v=QDi6IX0uPEA   TODO    4:27  Kolkata quarter-final; mostly penalties + scuffle
+C21 https://www.youtube.com/watch?v=4e_-EBC5Bfg   MAYBE   4:24  [your file c14] MLA Cup shootout, edited (2.5 cuts/min), ends with ceremony
+C22 https://www.youtube.com/watch?v=rO5jmH0rXP8   MAYBE   5:39  [your file c13] Siliguri khep final, evening, heads in front, shootout under lights
+C23 https://www.youtube.com/watch?v=XT94bx9dCjI   OUT     1:13  under 1.5 min, Assam
+C24 https://www.youtube.com/watch?v=-fj-y52nqyA   MAYBE   2:36  [your file c12] informal match, shaky handheld, some frames of the ground
+C25 https://www.youtube.com/watch?v=KlG0bSyAL4Y   OUT     4:11  [your file c11] casual kickabout, far camera, players tiny, no crowd
+C26 https://www.youtube.com/watch?v=07nyRVyjIo8   TODO    5:01  handheld, tilted; a few long takes
+C27 https://www.youtube.com/watch?v=VdEvQvL3l6A   TODO    2:15  night match, floodlight glare
+C28 https://www.youtube.com/watch?v=WDTSUMT3vks   TODO    2:55  handheld, shaky
+C29 https://www.youtube.com/watch?v=SubL-K1FH98   TODO    ?     not in the extension's sheet; check length
+C30 https://www.youtube.com/watch?v=BGQewtzdRq4   TODO    ?     not in the extension's sheet; check length
