@@ -95,6 +95,31 @@ def test_two_markers_agree_and_settle(template, tmp_path):
         ("corner", "white"), ("goal", "red"), ("foul", "white"), ("throw_in", "red")]
 
 
+def test_marking_page_csv(template, tmp_path):
+    """The file data/test_matches/marker.html saves: BOM, Match ID / Marker /
+    kit rows above the headings, m:ss times, quoted notes."""
+    page = tmp_path / "t1_Anik.csv"
+    page.write_bytes(("\ufeffMatch ID,t1\r\nMarker,Anik\r\nTeam 1 kit,white\r\n"
+                      "Team 2 kit,red\r\n\r\n"
+                      "Time (mm:ss),Event,Team (kit colour),Jersey no.,Sure?,Notes\r\n"
+                      "3:03,Corner kick,white,,sure,\r\n"
+                      "7:26,Goal,red,9,sure,\"header, \"\"far post\"\"\"\r\n"
+                      "9:00,Foul,,,unsure,\r\n").encode("utf-8"))
+    match_id, marker, events = sts.load_marks(page)
+    assert (match_id, marker) == ("t1", "Anik")
+    assert [(e["time"], e["type"], e["team"], e["sure"]) for e in events] == [
+        (183, "corner", "white", True), (446, "goal", "red", True), (540, "foul", None, False)]
+    assert events[1]["notes"] == 'header, "far post"'
+
+    other = fill(template, tmp_path / "t1_Aryan.xlsx", "t1", "Aryan", [
+        ("03:05", "Corner kick", "white", None, "sure", None),
+        ("07:27", "Goal", "red", None, "sure", None),
+    ])
+    summary = sts.run_agree(page, other)                  # a .csv and an .xlsx mix
+    assert summary["both"] == 2
+    assert (tmp_path / "t1_settle.xlsx").exists()
+
+
 def test_unknown_event_is_reported(template, tmp_path):
     bad = fill(template, tmp_path / "T02_Anik.xlsx", "T02", "Anik",
                [("01:00", "Offside", None, None, None, None)])

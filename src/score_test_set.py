@@ -3,6 +3,7 @@ The journal test set: how well two people agree on what happened in a
 test match, and how well the frozen system finds it.
 
     python src/score_test_set.py agree T01_Anik.xlsx T01_Aryan.xlsx
+    (or the .csv files the marking page saves: T01_Anik.csv ...)
 
         Pairs the two markers' lists (the same event within 3 s, 5 s for
         fouls and shots), prints how well they agree for each event and
@@ -175,14 +176,21 @@ def load_marks(path):
     """(match id, marker, events) from a marking or settling file. Each
     event: time (s), type, team, sure, jersey, notes, keep, row."""
     path = Path(path)
-    book = _open(path)
-    sheet = None
-    for name in ("Events", "Settle"):
-        if name in book.sheetnames:
-            sheet = book[name]
-            break
-    sheet = sheet or book.active
-    rows = list(sheet.iter_rows(values_only=True))
+    if path.suffix.lower() == ".csv":
+        # From the marking page (data/test_matches/marker.html): the same
+        # columns, with "Match ID" and "Marker" rows above the headings.
+        import csv
+        with path.open(newline="", encoding="utf-8-sig") as file:
+            rows = [tuple(c if c != "" else None for c in row) for row in csv.reader(file)]
+    else:
+        book = _open(path)
+        sheet = None
+        for name in ("Events", "Settle"):
+            if name in book.sheetnames:
+                sheet = book[name]
+                break
+        sheet = sheet or book.active
+        rows = list(sheet.iter_rows(values_only=True))
     header, columns, info = None, {}, {}
     for n, row in enumerate(rows[:15]):
         names = [_norm(c) for c in row]

@@ -23,9 +23,35 @@ The clips are your own files t1.mp4 ... t16.mp4 in this folder (not in git,
 - `marks/T01_*.xlsx` ... `marks/T16_*.xlsx` and `rename_clips.ps1` are from the first
   numbering and are not used; do not mark in them.
 
+## Marking page (faster than the Excel files)
+
+Open `marker.html` (this folder) in Chrome or Edge. Pick the clip (t1.mp4), check
+the Match ID (filled from the file name) and Marker (Anik unless you change it),
+choose both kit colours, then play the clip with sound and press one key the
+moment each event happens:
+
+| Key | Event | Key | Event |
+| --- | --- | --- | --- |
+| G | Goal | K | Goal kick |
+| S | Shot | Y | Yellow card |
+| C | Corner kick | R | Red card |
+| F | Free kick | B | Kick-off |
+| O | Foul | H | Half time / full time |
+| P | Penalty | X | Shootout kick |
+| T | Throw-in | | |
+
+Then 1 or 2 = which team (Team 1 / Team 2 kit), U = not sure, Backspace = remove
+the last one, Space = play/pause, left/right arrow = 3 s back/on, [ ] = slower/faster.
+Each row can be fixed in the list, and the play button on a row watches it again.
+Marks are kept in the browser as you go; Save file (Ctrl+S) puts `t1_Anik.csv`
+in Downloads. Move it to `marks\`. The scorer reads `.csv` and `.xlsx` alike.
+"Continue a saved file" opens a saved .csv to carry on.
+
 When both markers have finished a clip:
 
-    python src\score_test_set.py agree data\test_matches\marks\t1_Anik.xlsx data\test_matches\marks\t1_Aryan.xlsx
+    python src\score_test_set.py agree data\test_matches\marks\t1_Anik.csv data\test_matches\marks\t1_Aryan.csv
+
+(or the .xlsx files, if you marked in Excel)
 
 then settle the yellow rows of `marks\t1_settle.xlsx` together. Only then run
 the app on the clip (Video tab, press only Kick-off) and score it:
