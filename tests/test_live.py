@@ -1277,7 +1277,7 @@ def _speaker(tmp_path, monkeypatch, answers, workers=1):
                                   notes.append, workers=workers)
     speaker.edge_ok = True
 
-    def edge(text, tries=3):
+    def edge(text, tries=3, deadline=None):
         asked.append(text)
         return answers(text)
 
@@ -1301,7 +1301,11 @@ def _until(test, seconds=5.0):
 
 
 def test_lines_that_matter_are_said_before_play_lines(tmp_path, monkeypatch):
-    speaker, ready, _, _ = _speaker(tmp_path, monkeypatch, lambda text: b"mp3")
+    import time
+
+    # Play lines are slow to make; the goal has a worker of its own.
+    speaker, ready, _, _ = _speaker(
+        tmp_path, monkeypatch, lambda text: b"mp3" if text == "গোল!" else (time.sleep(0.3) or b"mp3"))
     speaker.say({"id": 1, "text": "চলছে বলের লড়াই।"})
     speaker.say({"id": 2, "text": "দুই দলই সুযোগ খুঁজছে।"})
     speaker.say({"id": 3, "text": "গোল!"}, urgent=True)
@@ -1492,3 +1496,192 @@ def test_the_top_of_the_grass_is_found():
     top = live_engine.grass_top(frame)
     assert abs(top - 100 / 360) < 0.05
     assert live_engine.grass_top(np.zeros((360, 640, 3), dtype=np.uint8)) is None
+
+
+# -- goals from the scoreboard, the penalty, the buttons' lines ------------
+
+def _board_frames(goal_at=None, side=0, seconds=80.0, step=0.25, still=False, seed=1):
+    """(seconds, picture) of a broadcast: a moving picture (or a still one)
+    with a score graphic "0 - 0" at the top left; at goal_at one side's
+    digit becomes 1."""
+    import cv2
+
+    rng = np.random.default_rng(seed)
+    # A wide, blotchy scene the camera pans over (or stands still in front of).
+    scene = cv2.GaussianBlur(rng.integers(0, 255, (360, 3000, 3), dtype=np.uint8), (0, 0), 1.5)
+    scene = cv2.normalize(scene, None, 0, 255, cv2.NORM_MINMAX)
+    t = 0.0
+    while t < seconds:
+        x = 0 if still else int(t * 30) % (3000 - 640)
+        frame = scene[:, x:x + 640].copy()
+        cv2.rectangle(frame, (20, 15), (260, 55), (20, 20, 20), -1)
+        cv2.putText(frame, "HOME", (28, 47), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+        score = [0, 0]
+        if goal_at is not None and t >= goal_at:
+            score[side] = 1
+        cv2.putText(frame, f"{score[0]}-{score[1]}", (110, 47), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.9, (255, 255, 255), 2)
+        cv2.putText(frame, "AWAY", (175, 47), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+        yield t, frame
+        t += step
+
+
+def test_the_live_scoreboard_finds_a_goal():
+    import scoreboard
+
+    board = scoreboard.LiveScoreboard()
+    changes = []
+    for at, frame in _board_frames(goal_at=60.0, side=1):
+        changes += board.feed(at, frame)
+    assert board.found
+    assert [(c["side"], c["score"]) for c in changes] == [("away", (0, 1))]
+    assert 59.5 <= changes[0]["time"] <= 61.0
+
+
+def test_the_live_scoreboard_is_not_looked_for_on_a_still_camera():
+    import scoreboard
+
+    board = scoreboard.LiveScoreboard()
+    changes = []
+    for at, frame in _board_frames(goal_at=60.0, still=True):
+        changes += board.feed(at, frame)
+    assert not board.found and board.still_camera and changes == []
+
+
+def _board_match():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    _teams(match, ("white", "red"))
+    return match, said
+
+
+def test_a_goal_on_the_scoreboard_is_said_with_the_score_it_shows():
+    match, said = _board_match()
+    match.clock = 100.0
+    match.board_changes = [{"time": 98.0, "side": "away", "score": (0, 1), "side_colour": None}]
+    match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "goal" and line["source"] == "scoreboard"
+    assert "স্কোরবোর্ডে এখন ০-১" in line["text"]
+    assert sum(match.score.values()) == 1
+    # The operator says whose goal it was: told, once.
+    match.clock = 110.0
+    guessed = match.board_goal["team"]
+    other = "team_a" if guessed == "team_b" else "team_b"
+    match.operator("goal", other)
+    lines = _lines(said)
+    assert len(lines) == 2 and "গোলটি করেছে" in lines[1]["text"]
+    assert match.score[other] == 1 and match.score[guessed] == 0
+    assert match.board_sides["away"] == other
+    # The next change of that side is that team's goal, said with its name.
+    match.clock = 300.0
+    match.board_changes = [{"time": 298.0, "side": "away", "score": (0, 2), "side_colour": None}]
+    match._tick()
+    line = _lines(said)[-1]
+    assert line["source"] == "scoreboard" and line["team"] == other
+    assert match.score[other] == 2
+
+
+def test_the_goal_button_before_the_scoreboard_is_one_goal():
+    match, said = _board_match()
+    match.clock = 100.0
+    match.operator("goal", "team_b")
+    match.clock = 110.0
+    match.board_changes = [{"time": 106.0, "side": "away", "score": (0, 1), "side_colour": None}]
+    match._tick()
+    assert len(_lines(said)) == 1 and match.score == {"team_a": 0, "team_b": 1}
+    assert match.board_sides == {"away": "team_b", "home": "team_a"}
+
+
+def test_a_penalty_then_a_kick_then_the_scoreboard_is_a_penalty_goal():
+    match, said = _board_match()
+    match.clock = 10.0
+    match.operator("penalty", "team_a")
+    [given] = _lines(said)
+    assert given["type"] == "penalty" and "পেনাল্টি" in given["text"]
+    assert "নেওয়া হলো" not in given["text"]           # given, not taken yet
+    # Everybody waits, the kick at 0:27, play goes on: the penalty kick, not a free kick.
+    _running(match, 0, 20)
+    _standing(match, 20, 27)
+    _running(match, 27, 50)
+    for clock in range(28, 50, 2):
+        match.clock = float(clock)
+        match._tick()
+    kinds = [l["type"] for l in _lines(said)]
+    assert "penalty_kick" in kinds and "freekick" not in kinds
+    match.clock = 52.0
+    match.board_changes = [{"time": 50.0, "side": "home", "score": (1, 0), "side_colour": None}]
+    match._tick()
+    line = _lines(said)[-1]
+    assert line["type"] == "goal" and line["team"] == "team_a"
+    assert line["text"] in [t for t in match._texts(
+        dict(match.events[-1], template_type="penalty_goal"), match._light_match())]
+    assert match.score["team_a"] == 1
+
+
+def test_a_line_whose_voice_is_made_already_is_picked(tmp_path, monkeypatch):
+    match, said = _board_match()
+    speaker, _, _, _ = _speaker(tmp_path, monkeypatch, lambda text: b"mp3")
+    match.speaker = speaker
+    lines = match._button_lines()
+    corner = [t for t in lines if "কর্নার" in t and "সাদা" in t]
+    assert len(corner) >= 3                                    # every corner line for white
+    assert any("খেলা শুরু" in t for t in lines)
+    match.speaker.voice_name = "edge"
+    ready = corner[2]
+    path = speaker._cached("edge", ready)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"mp3")
+    for _ in range(5):
+        assert match._pick(corner) == ready
+
+
+def test_a_slow_online_voice_is_asked_again_and_the_first_answer_wins(tmp_path, monkeypatch):
+    import asyncio
+    import time
+    import types
+
+    calls = []
+
+    class Communicate:
+        def __init__(self, text, voice, **kwargs):
+            self.number = len(calls)
+            calls.append(time.monotonic())
+
+        async def stream(self):
+            await asyncio.sleep(5.0 if self.number == 0 else 0.05)
+            yield {"type": "audio", "data": b"mp3-%d" % self.number}
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=Communicate))
+    monkeypatch.setattr(live_engine, "EDGE_HEDGE", 0.2)
+    speaker = live_engine.Speaker("edge", "male", tmp_path, lambda *a: None, lambda n: None)
+    monkeypatch.setattr(speaker, "_edge_voice", lambda: "bn-BD-PradeepNeural")
+    started = time.monotonic()
+    assert speaker._edge("গোল!", 3, 3.0) == b"mp3-1"
+    assert time.monotonic() - started < 1.5 and len(calls) == 2
+
+
+def test_a_button_before_the_kits_are_known_still_says_its_line():
+    match, said = _match(filler=False)
+    match.kickoff = 0.0
+    match.intro_said = True
+    match.clock = 10.0
+    match.operator("corner_kick", "team_b")
+    [line] = _lines(said)
+    assert "কর্নার" in line["text"] and "দ্বিতীয় দল" in line["text"]
+
+
+def test_a_replay_is_said_once_and_nothing_new_is_said_about_it():
+    match, said = _board_match()
+    match.board.board = {"box": (0, 0, 1, 1)}          # a scoreboard was found
+    match.last_goal = (100.0, "team_a")
+    match.score["team_a"] = 1
+    match.board.hidden = [[106.0, None]]               # out of view since 1:46
+    match.clock = 110.0
+    match._tick()
+    [line] = _lines(said)
+    assert line["type"] == "replay" and "গোল" in line["text"]
+    match.clock = 112.0
+    match._tick()
+    assert len(_lines(said)) == 1                       # once per replay
+    assert match._in_replay(108.0, 112.0) and not match._in_replay(100.0, 112.0)

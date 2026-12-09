@@ -1,0 +1,39 @@
+{
+  // Terminal > Run Task... > "Build setup file": makes dist\ProjectR-Setup.exe.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build setup file",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\installer\\build.ps1"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Build offline setup file (everything inside, about 3 GB)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\installer\\build.ps1", "-Offline"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Start Project R (desktop app)",
+      "type": "shell",
+      "command": "${workspaceFolder}\\desktop\\Project R.bat",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Start Project R (show messages and errors)",
+      "type": "shell",
+      "command": "${workspaceFolder}\\desktop\\Project R.bat",
+      "args": ["--console"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    }
+  ]
+}

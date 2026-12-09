@@ -48,7 +48,7 @@ flowchart TD
 `webapp/` runs the pipeline while the match is played and shows it in a browser: the picture, the Bengali lines, the voice, a scoreboard.
 
 ```powershell
-pip install -r requirements-webapp.txt
+pip install -r requirements.txt
 python webapp/server.py                  # then open http://127.0.0.1:8000
 python webapp/server.py --host 0.0.0.0   # phones and laptops on the same Wi-Fi can watch too
 ```
@@ -90,7 +90,7 @@ A video in the list marked "finished" already has `outputs/tracking/<name>_comme
 `desktop/app.py` is the same page in a window of its own. It starts the server itself and stops it when the window is closed, so there is no terminal to keep open.
 
 ```powershell
-pip install -r requirements-desktop.txt     # pywebview, a few MB; uses the WebView2 that Windows 10/11 already has
+pip install -r requirements.txt            # includes pywebview; uses the WebView2 that Windows 10/11 already has
 python desktop/app.py                       # or double-click  desktop\Project R.bat
 python desktop/app.py --share               # phones and other PCs on the Wi-Fi can join
 python desktop/app.py --connect 192.168.0.5 # only a window onto the PC that runs the match
@@ -102,6 +102,17 @@ powershell -ExecutionPolicy Bypass -File desktop\make_shortcut.ps1    # a "Proje
 **A slow picture?** The *Camera* box under the picture shows how many pictures a second camera 1 really gives, and how many the page shows (the camera tiles show it per camera). A low first number is the camera, not the PC: webcams slow down in poor light, and two webcams on one USB hub share its bandwidth. The page also says so in the notes after a few seconds.
 
 Without pywebview it opens an Edge or Chrome app window instead. Its settings and the server log stay in `.cache/desktop/` inside the project. (pywebview was chosen over Electron or Tauri because it needs no Node.js or Rust toolchain and no 300 MB browser of its own: the heavy part of this project is the Python engine, which has to be installed anyway.)
+
+### Setup file for friends (Windows)
+
+`dist\ProjectR-Setup.exe` installs the desktop app on any Windows 10/11 PC, no Python or VS Code needed. To make it:
+
+- **In VS Code:** Terminal → Run Task… → **Build setup file** (or `powershell -ExecutionPolicy Bypass -File installer\build.ps1`). The first time it fetches uv and Inno Setup into `.cache\tools` and `installer\bin` inside the project, nothing onto C:.
+- **On GitHub:** Actions → **Windows setup file** → Run workflow. It builds the file, installs it on a clean Windows machine to check it, and puts it under the run's *Artifacts*.
+
+**Offline setup (nothing to download afterwards):** Run Task → **Build offline setup file** (or `build.ps1 -Offline`), or tick *offline* when running the GitHub workflow. It puts Python, PyTorch with CUDA (it also runs on PCs without an NVIDIA card, just slower), all libraries and the offline Bengali voice inside. That's about 3 GB, so it comes as the folder `dist\ProjectR-Offline\` (ProjectR-Setup.exe plus its .bin parts). Give friends the whole folder. The first build downloads about 4 GB into `.cache\stage` inside the project. Only the online voice (edge) needs internet while a match runs; choose the MMS voice to be fully offline.
+
+The online file is about 30 MB. On the friend's PC it asks for a folder (any drive), copies the app, then downloads Python and the AI libraries into that same folder: PyTorch with CUDA when there is an NVIDIA card (about 4.5 GB in all, driver 580 or newer), the CPU build otherwise (about 2 GB, slower commentary); it installs the same `requirements.txt` as the project. Then it adds Start menu entries (Project R, Project R for phones on the Wi-Fi, Repair, Uninstall) and a desktop icon. Uninstall removes the downloads but keeps the videos and saved matches. The file is not signed, so Windows may show "Windows protected your PC": click *More info* → *Run anyway*.
 
 ### iPhone app
 
@@ -123,7 +134,7 @@ $env:PIP_CACHE_DIR = "$PWD\.cache\pip"; $env:TEMP = "$PWD\.cache\tmp"; $env:TMP 
 python src/setup_models.py --install    # extra packages + every model, all inside the project folder
 ```
 
-This installs `requirements-models.txt` (EasyOCR and BoxMOT without their dependencies, so they cannot replace the project's OpenCV 5) and downloads YOLO26, PARSeq, the EasyOCR text detector, LMBN ReID, ResNet-152, NetVLAD++ and the Bengali MMS-TTS voice into `.cache/`.
+This installs `requirements.txt` (EasyOCR and BoxMOT without their dependencies, so they cannot replace the project's OpenCV 5) and downloads YOLO26, PARSeq, the EasyOCR text detector, LMBN ReID, ResNet-152, NetVLAD++ and the Bengali MMS-TTS voice into `.cache/`.
 
 ### Football detector (train once, on your GPU)
 

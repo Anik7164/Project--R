@@ -58,7 +58,9 @@ MAIN_ROLE = {
 # Moments about a team, not a player: their lines never name a player.
 TEAM_EVENTS = {"big_chance", "attack", "whistle_stop", "possession_spell",
                "goal_celebration", "penalty_kick", "shootout_kick", "shootout_start",
-               "freekick_restart", "throw_in_restart", "foul_restart"}
+               "freekick_restart", "throw_in_restart", "foul_restart",
+               "corner_awarded", "freekick_awarded", "penalty_awarded", "yellow_card_team",
+               "red_card_team", "goal_board", "penalty_goal"}
 # Events about two players: {from_player} and {to_player}.
 SECOND_ROLE = {
     "pass": "receiver",

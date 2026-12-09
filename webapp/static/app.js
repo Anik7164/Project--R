@@ -27,16 +27,18 @@ const TYPE_LABEL = {
   run_with_ball: "Run", tackle_won: "Tackle", player_down: "Tackle", interception: "Interception",
   attack: "Attack", match_intro: "Teams", filler: "Play", kickoff: "Kick-off",
   half_time: "Half-time", second_half: "Second half", full_time: "Full time",
-  undo_goal: "Goal taken back", throw_in: "Throw-in",
+  undo_goal: "Goal taken back", throw_in: "Throw-in", goal_fixed: "Goal (team corrected)",
+  goal_confirmed: "Goal (team)", replay: "Replay",
 };
 const SOURCE_LABEL = {
   crowd: "from the crowd", whistle: "from the whistle", "crowd+huddle": "roar and celebration",
   possession: "from the ball", stillness: "players standing still", rules: "from the ball",
   operator: "operator", teams: "kit colours", filler: "", "player down": "player on the ground",
+  scoreboard: "from the scoreboard",
 };
 const BIG = new Set(["goal", "penalty", "penalty_kick", "shootout_start", "shootout_kick",
-  "kickoff", "half_time", "second_half", "full_time"]);
-const QUIET = new Set(["filler", "pass", "long_pass", "run_with_ball", "possession_spell"]);
+  "kickoff", "half_time", "second_half", "full_time", "goal_fixed", "goal_confirmed"]);
+const QUIET = new Set(["filler", "pass", "long_pass", "run_with_ball", "possession_spell", "replay"]);
 const BN_DIGITS = "০১২৩৪৫৬৭৮৯";
 const bn = (n) => String(n).replace(/\d/g, (d) => BN_DIGITS[d]);
 
@@ -244,7 +246,25 @@ function releaseLines(at) {
   }
 }
 
+// With the voice on, a play line (QUIET) shows up when it is said, so the
+// feed never has a line that was not heard; one left unsaid is not shown.
+// Lines that matter show at once and are said as soon as their voice is ready.
+let matchVoice = "edge";
+
 function showLine(line, old) {
+  if (!old && soundWanted && matchVoice !== "off" && QUIET.has(line.type)) {
+    speech.push({ line, since: nowSeconds() });
+    speakNext();
+    return;
+  }
+  renderLine(line, old);
+  if (old) return;
+  showCaption(line.text, 5000);
+  speech.push({ line, since: nowSeconds() });
+  speakNext();
+}
+
+function renderLine(line, old) {
   const entry = byId.get(line.id);
   const item = document.createElement("li");
   if (BIG.has(line.type)) item.classList.add("big");
@@ -270,11 +290,8 @@ function showLine(line, old) {
   $("feed").prepend(item);
   entry.element = item;
   $("feedEmpty").hidden = true;
-  $("lineCount").textContent = `${byId.size} line${byId.size === 1 ? "" : "s"}`;
-  if (old) return;
-  showCaption(line.text, 5000);
-  speech.push({ line, since: nowSeconds() });
-  speakNext();
+  const shown = [...byId.values()].filter((e) => e.element).length;
+  $("lineCount").textContent = `${shown} line${shown === 1 ? "" : "s"}`;
 }
 
 function showCaption(text, milliseconds) {
@@ -325,6 +342,7 @@ function speakNext() {
   const next = speech[index];
   speech.splice(0, index + 1);     // the lines after it stay, in order
   const entry = byId.get(next.line.id);
+  if (entry && !entry.element) renderLine(next.line, false);   // a play line: shown as it is said
   const player = new Audio(serverUrl(next.line.audio));
   player.volume = $("voiceVolume").value / 100;
   speaking = player;
@@ -595,6 +613,7 @@ function connect() {
     }
     const message = JSON.parse(event.data);
     if (message.type === "hello") {
+      if (message.settings && message.settings.voice) matchVoice = message.settings.voice;
       onStats(message.stats);
       message.lines.forEach((line) => onLine(line, true));
       message.notes.forEach(onNote);
@@ -870,6 +889,7 @@ function restoreSettings() {
 async function settingChanged(id, field) {
   const value = $(id)[field];
   remember(`setting.${id}`, String(value));
+  if (id === "voice") matchVoice = value;
   if (!matchRunning()) return;
   if (!LIVE_SETTING[id]) {
     toast("Used from the next Start (this match goes on with the old one).");
